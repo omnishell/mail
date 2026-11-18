@@ -1,0 +1,217 @@
+#! /bin/bash
+
+_MAIL_DIR_RAW="${BASH_SOURCE[0]%/*}"
+[[ "$_MAIL_DIR_RAW" == "${BASH_SOURCE[0]}" ]] && _MAIL_DIR_RAW="."
+_MAIL_DIR="$(cd "$_MAIL_DIR_RAW" && pwd)"
+
+unalias mail 2>/dev/null || true
+
+__mail__() {
+    __load script helper --from "$_MAIL_DIR/mods"
+    __load script "*" --from "$_MAIL_DIR/mods/providers.d"
+
+    __mail__.__help__() {
+        local provs_csv provs_table
+        provs_csv="$(__mail_providers_csv)"
+        provs_table="$(__mail_providers_help_table)"
+        cat <<EOF >&2
+ABOUT:
+    omni email, drafts, folder & contact client (IMAP/SMTP + fzf)
+
+USAGE:
+    mail account <ls|get|new|set|rm> [<account>] [options]
+    mail folder  <ls|new|rm|set> [<folder>] [-a/--account <account>] [-U/--refresh] [--no-fzf]
+    mail email   ls [-a/--account <account>] [-F/--folder <folder>] [-r/--read] [-u/--unread] [-t/--title <title>] [-f/--from <sender>] [-R/--reverse] [-n/--max <N>] [-U/--refresh] [--no-fzf]
+    mail email   get [<id>] [-a/--account <account>] [-F/--folder <folder>] [-D/--download] [-o/--output <dir>]
+    mail email   attach [<id>] [-a/--account <account>] [-F/--folder <folder>] [-D/--download] [-o/--output <dir>]
+    mail email   send [<file>] [-a/--account <account>] [-T/--to <rcpt>] [-c/--cc <cc>] [-B/--bcc <bcc>] [-t/--title <title>] [-s/--subject <subj>] [-b/--body <text>] [-A/--attach <file>...] [-d/--draft] [-y/--yes]
+    mail email   mv [<id>...] [-t/--to <target_folder>] [-a/--account <account>] [-F/--folder <source_folder>]
+    mail email   cp [<id>...] [-t/--to <target_folder>] [-a/--account <account>] [-F/--folder <source_folder>]
+    mail email   rm [<id>...] [-a/--account <account>] [-F/--folder <folder>] [-y/--yes]
+    mail drafts  <ls|get|new|edit|send|rm> [<draft_id>] [-a/--account <account>]
+    mail contact <ls|get|new|set|rm> [<contact>] [options]
+
+REGISTERED PROVIDERS:
+    ${provs_csv}
+${provs_table}
+
+ACCOUNT COMMANDS ('mail account'):
+    account ls                         List registered accounts and status
+    account get <account>              Inspect configuration for <account>
+    account new <account> [options]    Register a new mail account (interactive or via flags)
+    account set <account> [options]    Modify settings/credentials in an existing account
+    account rm  <account>              Remove stored configuration for <account>
+
+FOLDER COMMANDS ('mail folder'):
+    folder ls  [-a <account>] [-U]     List folders (Enter in fzf opens emails in that folder)
+    folder new <folder> [-a <account>] Create a new remote IMAP folder
+    folder rm  [<folder>] [-a <acc>]   Delete a remote IMAP folder
+    folder set [<folder>] [-a <acc>]   Set default folder for <account>
+
+EMAIL COMMANDS ('mail email'):
+    email ls     [-a <acc>] [-F <fld>] List emails (Enter:read, Tab:mark, Ctrl-A:attach, Ctrl-F:folder, Ctrl-O:move, Ctrl-D:del, Ctrl-R:sync)
+    email get    [<id>] [-D] [-o <d>]  Read email & list attachments (pass -D to download attachments)
+    email attach [<id>] [-o <dir>]     Inspect and download attachments from an email
+    email send   [-a <acc>] [opts]     Compose & send an email (or save to drafts; repeatable -A <file>)
+    email mv     [<id>...] -t <folder> Move one or multiple emails to <folder>
+    email cp     [<id>...] -t <folder> Copy one or multiple emails to <folder>
+    email rm     [<id>...] [-a <acc>]  Delete one or multiple emails (with confirmation)
+
+DRAFTS COMMANDS ('mail drafts'):
+    drafts ls                          List local drafts (Enter:view, Ctrl-E:edit, Ctrl-S:send, Ctrl-D:delete)
+    drafts get  [<draft_id>]           Inspect a saved local draft
+    drafts new  [options]              Compose and save a new local draft
+    drafts edit [<draft_id>]           Edit a saved draft in \$EDITOR
+    drafts send [<draft_id>] [-a <ac>] Send a saved local draft and remove it from drafts
+    drafts rm   [<draft_id>...]        Delete one or multiple saved drafts
+
+CONTACT COMMANDS ('mail contact'):
+    contact ls [--no-fzf]              List contacts (Enter: details, Ctrl-S: compose email, Ctrl-D: delete)
+    contact get [<contact>]            Inspect details of a contact
+    contact new <contact> [options]    Create a new contact (-n/--name, -e/--email, -p/--phone, -o/--org)
+    contact set <contact> [options]    Modify an existing contact's fields
+    contact rm  [<contact>]            Remove a contact
+EOF
+    }
+
+    function mail() {
+        local cmd="${1:-}"
+        if [[ -z "$cmd" || "$cmd" == "-h" || "$cmd" == "--help" ]]; then
+            __mail__.__help__
+            return 0
+        fi
+        shift
+
+        case "$cmd" in
+            account|acc|a|conf|config)
+                __mail_account "$@"
+                ;;
+            folder|fld|f|mailbox|mb)
+                __mail_folder "$@"
+                ;;
+            email|e)
+                __mail_email "$@"
+                ;;
+            drafts|draft|d)
+                __mail_drafts "$@"
+                ;;
+            contact|cnt|c)
+                __mail_contact "$@"
+                ;;
+            *)
+                __log "Unknown command '$cmd'. Use: mail <account|folder|email|drafts|contact> ..." -t error -l mail
+                return 1
+                ;;
+        esac
+    }
+
+    __mail__.__compl__() {
+        local cur="${COMP_WORDS[COMP_CWORD]:-}"
+        local prev="${COMP_WORDS[COMP_CWORD-1]:-}"
+        local cmd="${COMP_WORDS[1]:-}"
+        local subcmd="${COMP_WORDS[2]:-}"
+        local provs="${MAIL_PROVIDERS[*]}"
+        local accs="$(__mail_accounts_list_names 2>/dev/null)"
+        local cnts="$(__mail_contacts_completion_words 2>/dev/null)"
+        local flds="$(__mail_folders_list_names 2>/dev/null)"
+        local drfs="$(__mail_drafts_list_ids 2>/dev/null)"
+
+        if [[ $COMP_CWORD -eq 1 ]]; then
+            COMPREPLY=( $(compgen -W "account folder email drafts contact --help -h" -- "$cur") )
+            return 0
+        fi
+
+        if [[ "$prev" == "-a" || "$prev" == "--account" ]]; then
+            COMPREPLY=( $(compgen -W "$accs" -- "$cur") )
+            return 0
+        fi
+        if [[ "$prev" == "-F" || "$prev" == "--folder" ]]; then
+            COMPREPLY=( $(compgen -W "$flds" -- "$cur") )
+            return 0
+        fi
+        if [[ ( "$subcmd" == "mv" || "$subcmd" == "cp" ) && ( "$prev" == "-t" || "$prev" == "--to" ) ]]; then
+            COMPREPLY=( $(compgen -W "$flds" -- "$cur") )
+            return 0
+        fi
+        if [[ "$prev" == "-p" || "$prev" == "--provider" ]]; then
+            COMPREPLY=( $(compgen -W "$provs" -- "$cur") )
+            return 0
+        fi
+        if [[ "$prev" == "-T" || "$prev" == "--to" || "$prev" == "-c" || "$prev" == "--cc" || "$prev" == "-B" || "$prev" == "--bcc" ]]; then
+            local prefix="" cur_tok="$cur"
+            if [[ "$cur" == *,* ]]; then
+                prefix="${cur%,*},"
+                cur_tok="${cur##*,}"
+            fi
+            local -a matches=( $(compgen -W "$cnts" -- "$cur_tok") )
+            COMPREPLY=( "${matches[@]/#/$prefix}" )
+            return 0
+        fi
+        if [[ "$prev" == "-A" || "$prev" == "--attach" || "$prev" == "-o" || "$prev" == "--output" ]]; then
+            COMPREPLY=( $(compgen -f -- "$cur") )
+            return 0
+        fi
+
+        case "$cmd" in
+            account|acc|a|conf|config)
+                if [[ $COMP_CWORD -eq 2 ]]; then
+                    COMPREPLY=( $(compgen -W "ls new set get rm" -- "$cur") )
+                elif [[ "$cur" == -* ]]; then
+                    COMPREPLY=( $(compgen -W "-p --provider -e --email -u --user -P --pass -t --token -n --name --imap --smtp -F --folder -d --default" -- "$cur") )
+                elif [[ $COMP_CWORD -eq 3 && ( "$subcmd" == "set" || "$subcmd" == "get" || "$subcmd" == "rm" ) ]]; then
+                    COMPREPLY=( $(compgen -W "$accs" -- "$cur") )
+                fi
+                ;;
+            folder|fld|f|mailbox|mb)
+                if [[ $COMP_CWORD -eq 2 ]]; then
+                    COMPREPLY=( $(compgen -W "ls new rm set" -- "$cur") )
+                elif [[ "$cur" == -* ]]; then
+                    COMPREPLY=( $(compgen -W "-a --account -U --refresh --no-fzf -y --yes" -- "$cur") )
+                elif [[ $COMP_CWORD -eq 3 && ( "$subcmd" == "rm" || "$subcmd" == "set" ) ]]; then
+                    COMPREPLY=( $(compgen -W "$flds" -- "$cur") )
+                fi
+                ;;
+            email|e)
+                if [[ $COMP_CWORD -eq 2 ]]; then
+                    COMPREPLY=( $(compgen -W "ls get attach send mv cp rm sync" -- "$cur") )
+                elif [[ "$subcmd" == "ls" || "$subcmd" == "list" ]]; then
+                    COMPREPLY=( $(compgen -W "-a --account -F --folder -r --read -u --unread -t --title -s --subject -f --from -n --max -R --reverse -U --refresh --no-fzf" -- "$cur") )
+                elif [[ "$subcmd" == "get" || "$subcmd" == "read" || "$subcmd" == "attach" || "$subcmd" == "attachments" ]]; then
+                    COMPREPLY=( $(compgen -W "-a --account -F --folder -D --download -o --output" -- "$cur") )
+                elif [[ "$subcmd" == "send" || "$subcmd" == "compose" ]]; then
+                    if [[ "$cur" == -* ]]; then
+                        COMPREPLY=( $(compgen -W "-a --account -T --to -c --cc -B --bcc -t --title -s --subject -b --body -A --attach -d --draft -y --yes" -- "$cur") )
+                    else
+                        COMPREPLY=( $(compgen -f -- "$cur") )
+                    fi
+                elif [[ "$subcmd" == "mv" || "$subcmd" == "move" || "$subcmd" == "cp" || "$subcmd" == "copy" ]]; then
+                    COMPREPLY=( $(compgen -W "-a --account -F --folder -t --to" -- "$cur") )
+                elif [[ "$subcmd" == "rm" || "$subcmd" == "del" ]]; then
+                    COMPREPLY=( $(compgen -W "-a --account -F --folder -y --yes" -- "$cur") )
+                fi
+                ;;
+            drafts|draft|d)
+                if [[ $COMP_CWORD -eq 2 ]]; then
+                    COMPREPLY=( $(compgen -W "ls get new edit send rm" -- "$cur") )
+                elif [[ "$cur" == -* ]]; then
+                    COMPREPLY=( $(compgen -W "-a --account -T --to -c --cc -B --bcc -t --title -s --subject -b --body -A --attach -y --yes --no-fzf" -- "$cur") )
+                elif [[ $COMP_CWORD -eq 3 && ( "$subcmd" == "get" || "$subcmd" == "edit" || "$subcmd" == "send" || "$subcmd" == "rm" ) ]]; then
+                    COMPREPLY=( $(compgen -W "$drfs" -- "$cur") )
+                fi
+                ;;
+            contact|cnt|c)
+                if [[ $COMP_CWORD -eq 2 ]]; then
+                    COMPREPLY=( $(compgen -W "ls get new set rm" -- "$cur") )
+                elif [[ "$cur" == -* ]]; then
+                    COMPREPLY=( $(compgen -W "-n --name -e --email -p --phone -o --org -N --notes --no-fzf" -- "$cur") )
+                elif [[ $COMP_CWORD -eq 3 && ( "$subcmd" == "get" || "$subcmd" == "set" || "$subcmd" == "rm" ) ]]; then
+                    COMPREPLY=( $(compgen -W "$cnts" -- "$cur") )
+                fi
+                ;;
+        esac
+    }
+
+    __mail__.__init__() {
+        __compl mail
+    }
+}

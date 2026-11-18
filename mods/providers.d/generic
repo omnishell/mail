@@ -1,0 +1,9 @@
+#! /bin/bash
+
+__generic__() {
+    __mail_register_provider "generic" \
+        --aliases "custom,imap,smtp" \
+        --imap "" \
+        --smtp "" \
+        --desc "Custom RFC-compliant IMAPS / SMTPS server"
+}

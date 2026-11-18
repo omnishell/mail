@@ -1,0 +1,2909 @@
+#! /bin/bash
+
+__helper__() {
+
+    # =========================================================================
+    # PROVIDER REGISTRY & CONTRACT ABSTRACTION
+    # =========================================================================
+    declare -ga MAIL_PROVIDERS=()
+    declare -gA MAIL_PROVIDER_ALIASES=()
+    declare -gA MAIL_PROVIDER_META=()
+
+    __mail_register_provider() {
+        local name="${1,,}"; shift || true
+        [[ -z "$name" ]] && return 1
+
+        local aliases="" imap="" smtp="" desc=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --aliases) aliases="$2"; shift 2 ;;
+                --imap)    imap="$2"; shift 2 ;;
+                --smtp)    smtp="$2"; shift 2 ;;
+                --desc)    desc="$2"; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+
+        local existing found=0
+        for existing in "${MAIL_PROVIDERS[@]}"; do
+            [[ "$existing" == "$name" ]] && { found=1; break; }
+        done
+        (( found == 0 )) && MAIL_PROVIDERS+=("$name")
+
+        MAIL_PROVIDER_ALIASES["$name"]="$name"
+        if [[ -n "$aliases" ]]; then
+            local IFS=',' a
+            for a in $aliases; do
+                a="${a,,}"
+                a="${a#"${a%%[![:space:]]*}"}"
+                a="${a%"${a##*[![:space:]]}"}"
+                [[ -n "$a" ]] && MAIL_PROVIDER_ALIASES["$a"]="$name"
+            done
+        fi
+
+        MAIL_PROVIDER_META["${name}:imap"]="$imap"
+        MAIL_PROVIDER_META["${name}:smtp"]="$smtp"
+        MAIL_PROVIDER_META["${name}:desc"]="$desc"
+    }
+
+    __mail_norm_provider() {
+        local p="${1,,}"
+        p="${p#"${p%%[![:space:]]*}"}"
+        p="${p%"${p##*[![:space:]]}"}"
+        if [[ -n "$p" && -n "${MAIL_PROVIDER_ALIASES[$p]:-}" ]]; then
+            echo "${MAIL_PROVIDER_ALIASES[$p]}"
+        else
+            echo "$p"
+        fi
+    }
+
+    __mail_is_provider() {
+        local p="$(__mail_norm_provider "$1")"
+        [[ -n "$p" && -n "${MAIL_PROVIDER_ALIASES[$p]:-}" ]]
+    }
+
+    __mail_providers_csv() {
+        local OIFS="$IFS"
+        IFS=', '
+        echo "${MAIL_PROVIDERS[*]}"
+        IFS="$OIFS"
+    }
+
+    __mail_providers_help_table() {
+        local p desc
+        for p in "${MAIL_PROVIDERS[@]}"; do
+            desc="${MAIL_PROVIDER_META["${p}:desc"]:-}"
+            [[ -n "$desc" ]] && printf "    - %-12s %s\n" "$p" "$desc"
+        done
+    }
+
+    __mail_call_provider() {
+        local prov="$(__mail_norm_provider "$1")" method="$2"
+        shift 2
+        local fn="__mail_provider_${prov}_${method}"
+        if declare -f "$fn" >/dev/null 2>&1; then
+            "$fn" "$@"
+        else
+            "__mail_imap_${method}" "$@"
+        fi
+    }
+
+    __mail_norm_url() {
+        local proto="$1" url="$2"
+        [[ -z "$url" ]] && return 0
+        if [[ "$url" != *"://"* ]]; then
+            if [[ "$proto" == "imap" ]]; then
+                url="imaps://${url}"
+                [[ "${url#imaps://}" != *:* ]] && url="${url}:993"
+            else
+                url="smtps://${url}"
+                [[ "${url#smtps://}" != *:* ]] && url="${url}:465"
+            fi
+        fi
+        echo "${url%/}"
+    }
+
+    __mail_urlencode_folder() {
+        local LC_ALL=C
+        local str="$1" i c out="" hex
+        for (( i=0; i<${#str}; i++ )); do
+            c="${str:i:1}"
+            case "$c" in
+                [a-zA-Z0-9.~_/-]) out+="$c" ;;
+                *) printf -v hex '%%%02X' "'$c"; out+="$hex" ;;
+            esac
+        done
+        printf '%s' "$out"
+    }
+
+    # =========================================================================
+    # W3M, PAGER & MIMETYPE DISPATCHER
+    # =========================================================================
+    __mail_display_stream() {
+        if [[ -t 1 && -n "${PAGER:-}" ]]; then
+            if [[ "$PAGER" == *less* && "$PAGER" != *-R* && "$PAGER" != *-r* ]]; then
+                $PAGER -R
+            else
+                $PAGER
+            fi
+        else
+            cat
+        fi
+    }
+
+    # Open HTML email or attachment in interactive w3m, $PAGER, or system MIME handler
+    __mail_open_by_mimetype() {
+        local filepath="$1" mtype="${2:-application/octet-stream}"
+        [[ ! -f "$filepath" ]] && return 1
+        mtype="${mtype,,}"
+
+        case "$mtype" in
+            text/html*)
+                if [[ -t 0 && -t 1 ]]; then
+                    if command -v w3m >/dev/null 2>&1; then
+                        w3m -I UTF-8 -O UTF-8 -T text/html \
+                            -o confirm_qq=0 \
+                            -o display_link_number=1 \
+                            -o color=1 \
+                            "$filepath" </dev/tty >/dev/tty
+                        return 0
+                    elif command -v lynx >/dev/null 2>&1; then
+                        lynx -force_html -assume_charset=UTF-8 "$filepath" </dev/tty >/dev/tty
+                        return 0
+                    elif command -v elinks >/dev/null 2>&1; then
+                        elinks "$filepath" </dev/tty >/dev/tty
+                        return 0
+                    fi
+                fi
+                __mail_display_stream < "$filepath"
+                ;;
+            text/*|application/json*|application/xml*|application/javascript*|message/rfc822*)
+                if [[ -t 0 && -t 1 ]] && [[ -z "${PAGER:-}" ]] && command -v w3m >/dev/null 2>&1; then
+                    w3m -I UTF-8 -O UTF-8 \
+                        -o confirm_qq=0 \
+                        -o display_link_number=1 \
+                        -o color=1 \
+                        "$filepath" </dev/tty >/dev/tty
+                else
+                    __mail_display_stream < "$filepath"
+                fi
+                ;;
+            *)
+                if declare -f __open >/dev/null 2>&1; then
+                    __open "$filepath"
+                elif command -v run-mailcap >/dev/null 2>&1; then
+                    run-mailcap "${mtype}:${filepath}"
+                elif command -v xdg-open >/dev/null 2>&1; then
+                    xdg-open "$filepath" >/dev/null 2>&1 &
+                elif command -v open >/dev/null 2>&1; then
+                    open "$filepath" >/dev/null 2>&1 &
+                elif command -v w3m >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
+                    w3m -o confirm_qq=0 "$filepath" </dev/tty >/dev/tty
+                else
+                    __mail_display_stream < "$filepath"
+                fi
+                ;;
+        esac
+    }
+
+    # =========================================================================
+    # PURE AWK RFC 2047 MIME HEADER DECODER (Quoted-Printable & Base64)
+    # =========================================================================
+    __mail_decode_mime() {
+        LC_ALL=C awk '
+            BEGIN {
+                b64_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+                for (i = 1; i <= 64; i++) {
+                    b64_map[substr(b64_chars, i, 1)] = i - 1
+                }
+                for (i = 0; i < 16; i++) {
+                    hex_map[sprintf("%x", i)] = i
+                    hex_map[sprintf("%X", i)] = i
+                }
+            }
+            function decode_qp(s, is_hdr,    out, i, n, c, h1, h2) {
+                if (is_hdr) gsub(/_/, " ", s)
+                out = ""
+                n = length(s)
+                i = 1
+                while (i <= n) {
+                    c = substr(s, i, 1)
+                    if (c == "=" && i + 2 <= n) {
+                        h1 = substr(s, i + 1, 1)
+                        h2 = substr(s, i + 2, 1)
+                        if ((h1 in hex_map) && (h2 in hex_map)) {
+                            out = out sprintf("%c", hex_map[h1] * 16 + hex_map[h2])
+                            i += 3
+                            continue
+                        }
+                    }
+                    out = out c
+                    i++
+                }
+                return out
+            }
+            function decode_b64(s,    out, i, j, n, c, v, buf, bits, pwr, b1) {
+                gsub(/[^A-Za-z0-9+\/=]/, "", s)
+                out = ""
+                n = length(s)
+                buf = 0; bits = 0
+                for (i = 1; i <= n; i++) {
+                    c = substr(s, i, 1)
+                    if (c == "=") break
+                    if (!(c in b64_map)) continue
+                    v = b64_map[c]
+                    buf = buf * 64 + v
+                    bits += 6
+                    if (bits >= 8) {
+                        bits -= 8
+                        pwr = 1
+                        for (j = 1; j <= bits; j++) pwr *= 2
+                        b1 = int(buf / pwr)
+                        buf = buf % pwr
+                        out = out sprintf("%c", b1)
+                    }
+                }
+                return out
+            }
+            function decode_rfc2047(line,    out, pre, tok, enc, payload) {
+                while (match(line, /\?=[ \t]+=\?/)) {
+                    line = substr(line, 1, RSTART + 1) substr(line, RSTART + RLENGTH - 2)
+                }
+                out = ""
+                while (match(line, /=\?[^?]+\?[BbQq]\?[^?]*\?=/)) {
+                    pre = substr(line, 1, RSTART - 1)
+                    tok = substr(line, RSTART, RLENGTH)
+                    line = substr(line, RSTART + RLENGTH)
+
+                    sub(/^=\?[^?]+\?/, "", tok)
+                    enc = tolower(substr(tok, 1, 1))
+                    payload = substr(tok, 3, length(tok) - 4)
+
+                    if (enc == "q") {
+                        out = out pre decode_qp(payload, 1)
+                    } else if (enc == "b") {
+                        out = out pre decode_b64(payload)
+                    } else {
+                        out = out pre payload
+                    }
+                }
+                return out line
+            }
+            {
+                print decode_rfc2047($0)
+            }
+        '
+    }
+
+    # =========================================================================
+    # OMNIRC ACCOUNT STATE & KV PARSERS
+    # =========================================================================
+    __mail_load_omnirc() {
+        declare -gA MAIL_CONF 2>/dev/null || true
+        local target="${OMNIRC:-$HOME/.omnirc}"
+        [[ -f "$target" ]] && source "$target"
+    }
+
+    __mail_save_omnirc() {
+        local target="${OMNIRC:-$HOME/.omnirc}"
+        local tmp="${target}.tmp"
+        local in_block=0
+
+        if [[ -f "$target" ]]; then
+            while IFS= read -r line || [[ -n "$line" ]]; do
+                if [[ "$line" == "# --- MAIL AUTO START ---" ]]; then in_block=1; continue; fi
+                if [[ "$line" == "# --- MAIL AUTO END ---" ]]; then in_block=0; continue; fi
+                if (( in_block == 0 )); then printf "%s\n" "$line" >> "$tmp"; fi
+            done < "$target"
+        else
+            touch "$tmp"
+        fi
+
+        {
+            echo "# --- MAIL AUTO START ---"
+            echo "declare -gA MAIL_CONF 2>/dev/null || true"
+            local k
+            for k in "${!MAIL_CONF[@]}"; do
+                echo "MAIL_CONF[\"$k\"]=\"${MAIL_CONF[$k]}\""
+            done
+            echo "# --- MAIL AUTO END ---"
+        } >> "$tmp"
+
+        mv "$tmp" "$target"
+    }
+
+    __mail_get_conf() {
+        local acc="$1" key="$2"
+        __mail_load_omnirc
+        local conf="${MAIL_CONF[$acc]:-}"
+        local -a pairs=()
+        IFS=';' read -ra pairs <<< "$conf"
+        local pair
+        for pair in "${pairs[@]}"; do
+            if [[ "${pair%%=*}" == "$key" ]]; then
+                echo "${pair#*=}"
+                return 0
+            fi
+        done
+        return 1
+    }
+
+    __mail_accounts_list_names() {
+        __mail_load_omnirc
+        printf "%s\n" "${!MAIL_CONF[@]}" | LC_ALL=C sort
+    }
+
+    __mail_resolve_account() {
+        local acc="${1:-}"
+        __mail_load_omnirc
+
+        if [[ -n "$acc" ]]; then
+            if [[ -z "${MAIL_CONF[$acc]:-}" ]]; then
+                __log "Account '$acc' is not registered. Run 'mail account new $acc'." -t error -l mail
+                return 1
+            fi
+            echo "$acc"
+            return 0
+        fi
+
+        local k
+        for k in "${!MAIL_CONF[@]}"; do
+            if [[ "$(__mail_get_conf "$k" default)" == "true" ]]; then
+                echo "$k"
+                return 0
+            fi
+        done
+
+        local -a all_accs=("${!MAIL_CONF[@]}")
+        if (( ${#all_accs[@]} == 0 )); then
+            __log "No mail accounts registered. Run 'mail account new <name>'." -t error -l mail
+            return 1
+        elif (( ${#all_accs[@]} == 1 )); then
+            echo "${all_accs[0]}"
+            return 0
+        elif [[ -t 0 && -t 1 ]] && command -v fzf >/dev/null 2>&1; then
+            local picked
+            picked=$(printf "%s\n" "${all_accs[@]}" | LC_ALL=C sort | fzf --header="Select mail account" --prompt="Account > " --height=40% --layout=reverse --border)
+            [[ -n "$picked" ]] && { echo "$picked"; return 0; }
+        fi
+
+        __log "Multiple accounts registered; pass -a/--account <account>." -t error -l mail
+        return 1
+    }
+
+    # =========================================================================
+    # ACCOUNT COMMANDS ('mail account <ls|get|new|set|rm>')
+    # =========================================================================
+    __mail_account_ls() {
+        __mail_load_omnirc
+        if (( ${#MAIL_CONF[@]} == 0 )); then
+            __log "No mail accounts configured. Run 'mail account new <account>'." -t info -l mail
+            return 0
+        fi
+
+        printf "%-14s %-10s %-26s %-14s %-26s %s\n" "ACCOUNT" "PROVIDER" "EMAIL" "FOLDER" "IMAP" "DEFAULT"
+        printf "%-14s %-10s %-26s %-14s %-26s %s\n" "-------" "--------" "-----" "------" "----" "-------"
+        local acc prov email folder imap def
+        while IFS= read -r acc; do
+            [[ -z "$acc" ]] && continue
+            prov="$(__mail_get_conf "$acc" provider)"
+            email="$(__mail_get_conf "$acc" email)"
+            folder="$(__mail_get_conf "$acc" folder)"
+            imap="$(__mail_get_conf "$acc" imap)"
+            def="$(__mail_get_conf "$acc" default)"
+            printf "%-14s %-10s %-26s %-14s %-26s %s\n" "$acc" "${prov:-custom}" "${email:--}" "${folder:-INBOX}" "${imap:--}" "${def:-false}"
+        done < <(__mail_accounts_list_names)
+    }
+
+    __mail_account_get() {
+        local acc="${1:-}"
+        acc="$(__mail_resolve_account "$acc")" || return 1
+
+        local prov email user pass token name imap smtp folder def
+        prov="$(__mail_get_conf "$acc" provider)"
+        email="$(__mail_get_conf "$acc" email)"
+        user="$(__mail_get_conf "$acc" user)"
+        pass="$(__mail_get_conf "$acc" pass)"
+        token="$(__mail_get_conf "$acc" token)"
+        name="$(__mail_get_conf "$acc" name)"
+        imap="$(__mail_get_conf "$acc" imap)"
+        smtp="$(__mail_get_conf "$acc" smtp)"
+        folder="$(__mail_get_conf "$acc" folder)"
+        def="$(__mail_get_conf "$acc" default)"
+
+        printf "Account:   %s\n" "$acc"
+        printf "Provider:  %s\n" "${prov:-custom}"
+        printf "Name:      %s\n" "${name:--}"
+        printf "Email:     %s\n" "${email:--}"
+        printf "User:      %s\n" "${user:--}"
+        if [[ -n "$pass" ]]; then
+            printf "Password:  *** (%d chars)\n" "${#pass}"
+        else
+            printf "Password:  -\n"
+        fi
+        if [[ -n "$token" ]]; then
+            printf "Token:     *** (%d chars)\n" "${#token}"
+        else
+            printf "Token:     -\n"
+        fi
+        printf "IMAP URL:  %s\n" "${imap:--}"
+        printf "SMTP URL:  %s\n" "${smtp:--}"
+        printf "Folder:    %s\n" "${folder:-INBOX}"
+        printf "Default:   %s\n" "${def:-false}"
+    }
+
+    __mail_account_save_record() {
+        local mode="$1"; shift
+        __mail_load_omnirc
+        local acc="" has_flags=0
+        local -a rem=()
+
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -a|--account) acc="$2"; shift 2 ;;
+                -*)           has_flags=1; rem+=("$1"); shift ;;
+                *)
+                    if [[ -z "$acc" && $has_flags -eq 0 ]]; then
+                        acc="$1"
+                    else
+                        rem+=("$1")
+                    fi
+                    shift
+                    ;;
+            esac
+        done
+        set -- "${rem[@]}"
+
+        if [[ -z "$acc" && -t 0 && -t 1 ]]; then
+            if [[ "$mode" == "new" ]]; then
+                read -r -e -p "Account name (e.g., personal, work): " acc </dev/tty
+            else
+                acc="$(__mail_resolve_account "")" || return 1
+            fi
+        fi
+
+        if [[ -z "$acc" ]]; then
+            __log "Usage: mail account $mode <account> [-p <provider>] [-e <email>] [-u <user>] [-P <pass>] [-n <name>] [--imap <url>] [--smtp <url>] [-F <folder>] [-d|--default]" -t error -l mail
+            return 1
+        fi
+
+        if [[ "$mode" == "new" && -n "${MAIL_CONF[$acc]:-}" ]]; then
+            __log "Account '$acc' already exists. Use 'mail account set $acc' to modify it." -t error -l mail
+            return 1
+        elif [[ "$mode" == "set" && -z "${MAIL_CONF[$acc]:-}" ]]; then
+            __log "Account '$acc' does not exist. Use 'mail account new $acc' first." -t error -l mail
+            return 1
+        fi
+
+        local prov email user pass token name imap smtp folder def
+        prov="$(__mail_get_conf "$acc" provider)"
+        email="$(__mail_get_conf "$acc" email)"
+        user="$(__mail_get_conf "$acc" user)"
+        pass="$(__mail_get_conf "$acc" pass)"
+        token="$(__mail_get_conf "$acc" token)"
+        name="$(__mail_get_conf "$acc" name)"
+        imap="$(__mail_get_conf "$acc" imap)"
+        smtp="$(__mail_get_conf "$acc" smtp)"
+        folder="$(__mail_get_conf "$acc" folder)"
+        def="$(__mail_get_conf "$acc" default)"
+        [[ -z "$folder" ]] && folder="INBOX"
+        [[ -z "$def" ]] && def="false"
+
+        if (( has_flags == 0 )) && [[ -t 0 && -t 1 ]]; then
+            echo "Configuring account '$acc' (press Enter to keep current, '-' to clear):"
+            local in_val=""
+            read -r -e -p "  Provider ($(__mail_providers_csv)) [${prov:-generic}]: " in_val </dev/tty
+            [[ -n "$in_val" ]] && prov="$(__mail_norm_provider "$in_val")"
+            [[ -z "$prov" ]] && prov="generic"
+
+            [[ -z "$imap" ]] && imap="${MAIL_PROVIDER_META["${prov}:imap"]:-}"
+            [[ -z "$smtp" ]] && smtp="${MAIL_PROVIDER_META["${prov}:smtp"]:-}"
+
+            read -r -e -p "  Email address [${email:--}]: " in_val </dev/tty
+            [[ "$in_val" == "-" ]] && email="" || [[ -n "$in_val" ]] && email="$in_val"
+
+            read -r -e -p "  Display Name [${name:-$email}]: " in_val </dev/tty
+            [[ "$in_val" == "-" ]] && name="" || [[ -n "$in_val" ]] && name="$in_val"
+            [[ -z "$name" ]] && name="$email"
+
+            read -r -e -p "  Username [${user:-$email}]: " in_val </dev/tty
+            [[ "$in_val" == "-" ]] && user="" || [[ -n "$in_val" ]] && user="$in_val"
+            [[ -z "$user" ]] && user="$email"
+
+            read -r -e -s -p "  Password / App Password [$( [[ -n "$pass" ]] && echo "***" || echo "-" )]: " in_val </dev/tty
+            echo ""
+            [[ "$in_val" == "-" ]] && pass="" || [[ -n "$in_val" ]] && pass="$in_val"
+
+            read -r -e -p "  IMAP URL [${imap:--}]: " in_val </dev/tty
+            [[ -n "$in_val" ]] && imap="$in_val"
+
+            read -r -e -p "  SMTP URL [${smtp:--}]: " in_val </dev/tty
+            [[ -n "$in_val" ]] && smtp="$in_val"
+
+            read -r -e -p "  Default Folder [${folder:-INBOX}]: " in_val </dev/tty
+            [[ -n "$in_val" ]] && folder="$in_val"
+
+            read -r -e -p "  Default Account (true/false) [${def}]: " in_val </dev/tty
+            [[ "$in_val" == "true" || "$in_val" == "false" ]] && def="$in_val"
+        else
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    -p|--provider) prov="$(__mail_norm_provider "$2")"; shift 2 ;;
+                    -e|--email)    email="$2"; shift 2 ;;
+                    -u|--user)     user="$2"; shift 2 ;;
+                    -P|--pass)     pass="$2"; shift 2 ;;
+                    -t|--token)    token="$2"; shift 2 ;;
+                    -n|--name)     name="$2"; shift 2 ;;
+                    --imap)        imap="$2"; shift 2 ;;
+                    --smtp)        smtp="$2"; shift 2 ;;
+                    -F|--folder)   folder="$2"; shift 2 ;;
+                    -d|--default)
+                        if [[ -n "${2:-}" && "${2:-}" != -* ]]; then
+                            def="$2"; shift 2
+                        else
+                            def="true"; shift
+                        fi
+                        ;;
+                    *) shift ;;
+                esac
+            done
+            [[ -z "$prov" ]] && prov="generic"
+            [[ -z "$imap" ]] && imap="${MAIL_PROVIDER_META["${prov}:imap"]:-}"
+            [[ -z "$smtp" ]] && smtp="${MAIL_PROVIDER_META["${prov}:smtp"]:-}"
+            [[ -z "$user" ]] && user="$email"
+            [[ -z "$name" ]] && name="$email"
+        fi
+
+        imap="$(__mail_norm_url imap "$imap")"
+        smtp="$(__mail_norm_url smtp "$smtp")"
+
+        if [[ "$def" == "true" ]]; then
+            local k
+            for k in "${!MAIL_CONF[@]}"; do
+                MAIL_CONF["$k"]="${MAIL_CONF[$k]//default=true/default=false}"
+            done
+        fi
+
+        local val="provider=${prov};email=${email};user=${user};pass=${pass};token=${token};name=${name};imap=${imap};smtp=${smtp};folder=${folder};default=${def}"
+        MAIL_CONF["$acc"]="$val"
+        __mail_save_omnirc
+        __mail_cache_clear "$acc"
+        __log "Account '$acc' saved." -t success -l mail
+    }
+
+    __mail_account_rm() {
+        __mail_load_omnirc
+        local acc="${1:-}"
+        acc="$(__mail_resolve_account "$acc")" || return 1
+        unset "MAIL_CONF[$acc]"
+        __mail_save_omnirc
+        __mail_cache_clear "$acc"
+        __log "Account '$acc' removed." -t success -l mail
+    }
+
+    __mail_account() {
+        local sub="${1:-ls}"; shift || true
+        case "$sub" in
+            ls|list)        __mail_account_ls "$@" ;;
+            get|show)       __mail_account_get "$@" ;;
+            new|add)        __mail_account_save_record "new" "$@" ;;
+            set|edit|mod)   __mail_account_save_record "set" "$@" ;;
+            rm|del|delete)  __mail_account_rm "$@" ;;
+            *)
+                if [[ -n "${MAIL_CONF[$sub]:-}" ]]; then
+                    __mail_account_get "$sub" "$@"
+                else
+                    __log "Unknown account command '$sub'. Use: mail account <ls|get|new|set|rm>" -t error -l mail
+                    return 1
+                fi
+                ;;
+        esac
+    }
+
+    # =========================================================================
+    # FOLDER / MAILBOX MANAGEMENT ('mail folder <ls|new|rm|set>')
+    # =========================================================================
+    __mail_folder_cache_file() {
+        local acc="$1"
+        echo "$(__mail_cache_dir)/${acc}_folders.tsv"
+    }
+
+    __mail_imap_sync_folders() {
+        local acc="$1"
+        local imap fcache
+        imap="$(__mail_norm_url imap "$(__mail_get_conf "$acc" imap)")"
+        fcache="$(__mail_folder_cache_file "$acc")"
+        __mail_curl_auth_args "$acc" || return 1
+
+        local list_resp
+        list_resp=$(curl -fsSL --ssl-reqd "${MAIL_CURL_AUTH[@]}" --url "${imap}/" -X 'LIST "" "*"' 2>/dev/null | tr -d '\r') || {
+            __log "Failed to list folders on '$acc' ($imap)." -t error -l mail
+            return 1
+        }
+
+        LC_ALL=C awk '
+            /^\* LIST / {
+                line = $0
+                sub(/^\* LIST[ \t]+/, "", line)
+                flags = ""
+                if (match(line, /^\([^)]*\)/)) {
+                    flags = substr(line, RSTART + 1, RLENGTH - 2)
+                    line = substr(line, RSTART + RLENGTH)
+                }
+                if (tolower(flags) ~ /\\noselect/) next
+                sub(/^[ \t]+/, "", line)
+                if (match(line, /^("[^"]*"|NIL)[ \t]+/)) {
+                    line = substr(line, RSTART + RLENGTH)
+                }
+                sub(/^[ \t]+/, "", line)
+                if (line ~ /^".*"$/) {
+                    line = substr(line, 2, length(line) - 2)
+                    gsub(/\\"/, "\"", line)
+                    gsub(/\\\\/, "\\", line)
+                }
+                if (line != "") {
+                    printf "%s\t%s\n", line, (flags != "" ? flags : "-")
+                }
+            }
+        ' <<< "$list_resp" | LC_ALL=C sort -u -k1,1 > "${fcache}.tmp" && mv "${fcache}.tmp" "$fcache"
+    }
+
+    __mail_folders_list_names() {
+        local acc="${1:-}"
+        acc="$(__mail_resolve_account "$acc" 2>/dev/null)" || return 0
+        local fcache="$(__mail_folder_cache_file "$acc")"
+        if [[ ! -f "$fcache" || ! -s "$fcache" ]]; then
+            __mail_imap_sync_folders "$acc" >/dev/null 2>&1 || return 0
+        fi
+        [[ -f "$fcache" ]] && LC_ALL=C awk -F'\t' '{ print $1 }' "$fcache"
+    }
+
+    __mail_select_folder_interactive() {
+        local acc="$1" prompt_str="${2:-Folder > }"
+        local fcache="$(__mail_folder_cache_file "$acc")"
+        if [[ ! -f "$fcache" || ! -s "$fcache" ]]; then
+            __mail_imap_sync_folders "$acc" || return 1
+        fi
+        local cur_def="$(__mail_get_conf "$acc" folder)"
+        [[ -z "$cur_def" ]] && cur_def="INBOX"
+
+        if command -v fzf >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
+            local sel
+            sel=$(LC_ALL=C awk -F'\t' -v def="$cur_def" '
+                {
+                    mark = ($1 == def ? "*" : " ")
+                    printf "%s %-28s %s\n", mark, $1, ($2 != "-" ? "(" $2 ")" : "")
+                }
+            ' "$fcache" | fzf --header="Select folder (* = default)" --prompt="$prompt_str" --height=50% --layout=reverse --border)
+            [[ -z "$sel" ]] && return 1
+            echo "$sel" | LC_ALL=C awk '{ sub(/^\*[ \t]*/, ""); sub(/[ \t]*\([^)]*\)[ \t]*$/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); print }'
+        else
+            local in_fld=""
+            read -r -e -p "$prompt_str" in_fld </dev/tty
+            [[ -n "$in_fld" ]] && echo "$in_fld" || return 1
+        fi
+    }
+
+    __mail_folder_ls() {
+        local acc="" refresh=0 no_fzf=0
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -a|--account)        acc="$2"; shift 2 ;;
+                --account=*)         acc="${1#*=}"; shift ;;
+                -U|--refresh|--sync) refresh=1; shift ;;
+                --no-fzf|-l)         no_fzf=1; shift ;;
+                *) shift ;;
+            esac
+        done
+
+        acc="$(__mail_resolve_account "$acc")" || return 1
+        local fcache="$(__mail_folder_cache_file "$acc")"
+
+        if (( refresh == 1 )) || [[ ! -f "$fcache" || ! -s "$fcache" ]]; then
+            __mail_imap_sync_folders "$acc" || return 1
+        fi
+
+        if [[ ! -s "$fcache" ]]; then
+            __log "No folders found on '$acc'." -t info -l mail
+            return 0
+        fi
+
+        local cur_def="$(__mail_get_conf "$acc" folder)"
+        [[ -z "$cur_def" ]] && cur_def="INBOX"
+
+        local formatted
+        formatted=$(LC_ALL=C awk -F'\t' -v def="$cur_def" '
+            {
+                mark = ($1 == def ? "*" : " ")
+                printf "[%s] %-32s %s\n", mark, $1, ($2 != "-" ? $2 : "")
+            }
+        ' "$fcache")
+
+        if (( no_fzf == 1 )) || [[ ! -t 1 ]] || ! command -v fzf >/dev/null 2>&1; then
+            echo "$formatted"
+            return 0
+        fi
+
+        local fzf_out key selected chosen_fld
+        fzf_out=$(printf '%s\n' "$formatted" | fzf --expect=ctrl-r,ctrl-d,ctrl-s \
+            --header="[*] Folder   Flags  |  Enter: open folder  |  Ctrl-S: set default  |  Ctrl-R: sync  |  Ctrl-D: delete" \
+            --prompt="[$acc] Folders > " --height=55% --layout=reverse --border)
+        [[ -z "$fzf_out" ]] && return 0
+
+        key="${fzf_out%%$'\n'*}"
+        selected="${fzf_out#*$'\n'}"
+        [[ "$key" == "$fzf_out" ]] && { key=""; selected="$fzf_out"; }
+
+        if [[ "$key" == "ctrl-r" ]]; then
+            __mail_folder_ls -a "$acc" -U
+            return $?
+        fi
+
+        [[ -z "$selected" ]] && return 0
+        chosen_fld=$(LC_ALL=C awk '
+            {
+                sub(/^\[.\][ \t]+/, "")
+                if (match($0, /[ \t]+\\/)) {
+                    print substr($0, 1, RSTART - 1)
+                } else {
+                    sub(/[ \t]+$/, "")
+                    print $0
+                }
+            }
+        ' <<< "$selected")
+
+        if [[ "$key" == "ctrl-s" ]]; then
+            __mail_folder_set "$chosen_fld" -a "$acc"
+        elif [[ "$key" == "ctrl-d" ]]; then
+            __mail_folder_rm "$chosen_fld" -a "$acc"
+        else
+            __mail_email_ls -a "$acc" -F "$chosen_fld"
+        fi
+    }
+
+    __mail_folder_new() {
+        local acc="" fld=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -a|--account) acc="$2"; shift 2 ;;
+                --account=*)  acc="${1#*=}"; shift ;;
+                -*) shift ;;
+                *) [[ -z "$fld" ]] && fld="$1"; shift ;;
+            esac
+        done
+
+        acc="$(__mail_resolve_account "$acc")" || return 1
+        if [[ -z "$fld" && -t 0 && -t 1 ]]; then
+            read -r -e -p "New folder name: " fld </dev/tty
+        fi
+        [[ -z "$fld" ]] && { __log "Usage: mail folder new <folder> [-a <account>]" -t error -l mail; return 1; }
+
+        local imap="$(__mail_norm_url imap "$(__mail_get_conf "$acc" imap)")"
+        __mail_curl_auth_args "$acc" || return 1
+
+        if curl -fsSL --ssl-reqd "${MAIL_CURL_AUTH[@]}" --url "${imap}/" -X "CREATE \"${fld}\"" >/dev/null 2>&1; then
+            __mail_imap_sync_folders "$acc" >/dev/null 2>&1 || true
+            __log "Folder '$fld' created on '$acc'." -t success -l mail
+        else
+            __log "Failed to create folder '$fld' on '$acc'." -t error -l mail
+            return 1
+        fi
+    }
+
+    __mail_folder_rm() {
+        local acc="" fld="" auto_yes=0
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -a|--account) acc="$2"; shift 2 ;;
+                --account=*)  acc="${1#*=}"; shift ;;
+                -y|--yes)     auto_yes=1; shift ;;
+                -*) shift ;;
+                *) [[ -z "$fld" ]] && fld="$1"; shift ;;
+            esac
+        done
+
+        acc="$(__mail_resolve_account "$acc")" || return 1
+        if [[ -z "$fld" ]]; then
+            fld="$(__mail_select_folder_interactive "$acc" "Delete Folder > ")" || return 0
+        fi
+        [[ -z "$fld" ]] && { __log "Usage: mail folder rm <folder> [-a <account>]" -t error -l mail; return 1; }
+
+        if (( auto_yes == 0 )) && [[ -t 0 && -t 1 ]]; then
+            local ans=""
+            read -r -e -p "Permanently delete folder '$fld' on '$acc'? [y/N] " ans </dev/tty
+            case "$ans" in
+                [Yy]*) ;;
+                *) __log "Folder deletion cancelled." -t info -l mail; return 0 ;;
+            esac
+        fi
+
+        local imap="$(__mail_norm_url imap "$(__mail_get_conf "$acc" imap)")"
+        __mail_curl_auth_args "$acc" || return 1
+
+        if curl -fsSL --ssl-reqd "${MAIL_CURL_AUTH[@]}" --url "${imap}/" -X "DELETE \"${fld}\"" >/dev/null 2>&1; then
+            rm -f "$(__mail_cache_file "$acc" "$fld")" 2>/dev/null
+            __mail_imap_sync_folders "$acc" >/dev/null 2>&1 || true
+            __log "Folder '$fld' removed from '$acc'." -t success -l mail
+        else
+            __log "Failed to delete folder '$fld' from '$acc'." -t error -l mail
+            return 1
+        fi
+    }
+
+    __mail_folder_set() {
+        local acc="" fld=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -a|--account) acc="$2"; shift 2 ;;
+                --account=*)  acc="${1#*=}"; shift ;;
+                -*) shift ;;
+                *) [[ -z "$fld" ]] && fld="$1"; shift ;;
+            esac
+        done
+
+        acc="$(__mail_resolve_account "$acc")" || return 1
+        if [[ -z "$fld" ]]; then
+            fld="$(__mail_select_folder_interactive "$acc" "Set Default Folder > ")" || return 0
+        fi
+        [[ -z "$fld" ]] && { __log "Usage: mail folder set <folder> [-a <account>]" -t error -l mail; return 1; }
+
+        __mail_account_save_record "set" "$acc" -F "$fld"
+    }
+
+    __mail_folder() {
+        local sub="${1:-ls}"; shift || true
+        case "$sub" in
+            ls|list)        __mail_folder_ls "$@" ;;
+            new|add|create) __mail_folder_new "$@" ;;
+            rm|del|delete)  __mail_folder_rm "$@" ;;
+            set|default)    __mail_folder_set "$@" ;;
+            sync|refresh)   __mail_folder_ls -U "$@" ;;
+            *)              __mail_folder_ls "$sub" "$@" ;;
+        esac
+    }
+
+    # =========================================================================
+    # CONTACT STORE MANAGEMENT & INTERACTIVE READLINE COMPLETION
+    # =========================================================================
+    __mail_contact_store_file() {
+        local dir="${XDG_DATA_HOME:-$HOME/.local/share}/omni/mail"
+        mkdir -p "$dir"
+        echo "$dir/contacts.tsv"
+    }
+
+    __mail_contacts_list_ids() {
+        local store="$(__mail_contact_store_file)"
+        [[ ! -f "$store" ]] && return 0
+        LC_ALL=C awk -F'\t' 'NF >= 3 { print $1 }' "$store" | LC_ALL=C sort
+    }
+
+    __mail_contacts_completion_words() {
+        local store="$(__mail_contact_store_file)"
+        [[ ! -f "$store" ]] && return 0
+        LC_ALL=C awk -F'\t' 'NF >= 3 { print $1; print $3 }' "$store" | LC_ALL=C sort -u
+    }
+
+    __mail_readline_complete_contact() {
+        local cur="${READLINE_LINE:0:$READLINE_POINT}"
+        local suffix="${READLINE_LINE:$READLINE_POINT}"
+        local prefix="" token="$cur"
+        if [[ "$cur" == *,* ]]; then
+            prefix="${cur%,*}, "
+            token="${cur##*,}"
+            token="${token#"${token%%[![:space:]]*}"}"
+        fi
+
+        local store="$(__mail_contact_store_file)"
+        [[ ! -f "$store" || ! -s "$store" ]] && return 0
+
+        local -a candidates=()
+        mapfile -t candidates < <(LC_ALL=C awk -F'\t' -v tok="${token,,}" '
+            NF >= 3 {
+                if (tok == "" || index(tolower($1), tok) == 1 || index(tolower($2), tok) > 0 || index(tolower($3), tok) == 1) {
+                    printf "%s (%s <%s>)\n", $1, $2, $3
+                }
+            }
+        ' "$store")
+
+        local chosen=""
+        if (( ${#candidates[@]} == 1 )); then
+            chosen="${candidates[0]%% *}"
+        elif (( ${#candidates[@]} > 1 )) && command -v fzf >/dev/null 2>&1; then
+            local pick
+            pick=$(printf '%s\n' "${candidates[@]}" | fzf --height=35% --layout=reverse --border --prompt="Contact > " --query="$token")
+            [[ -n "$pick" ]] && chosen="${pick%% *}"
+        fi
+
+        if [[ -n "$chosen" ]]; then
+            local new_left="${prefix}${chosen}"
+            READLINE_LINE="${new_left}${suffix}"
+            READLINE_POINT=${#new_left}
+        fi
+    }
+
+    __mail_read_recipient_interactive() {
+        local prompt_str="$1" default_val="${2:-}"
+        local out_val=""
+        if [[ -t 0 && -t 1 ]]; then
+            bind -x '"\t": __mail_readline_complete_contact' 2>/dev/null || true
+            if [[ -n "$default_val" ]]; then
+                read -r -e -i "$default_val" -p "$prompt_str" out_val </dev/tty
+            else
+                read -r -e -p "$prompt_str" out_val </dev/tty
+            fi
+            bind '"\t": complete' 2>/dev/null || true
+        fi
+        printf '%s' "$out_val"
+    }
+
+    __mail_resolve_recipient() {
+        local raw_list="$1"
+        [[ -z "$raw_list" ]] && return 0
+        local store="$(__mail_contact_store_file)"
+        local IFS=',' item out_list=""
+        for item in $raw_list; do
+            item="${item#"${item%%[![:space:]]*}"}"
+            item="${item%"${item##*[![:space:]]}"}"
+            [[ -z "$item" ]] && continue
+            local resolved="$item"
+            if [[ -f "$store" ]]; then
+                local matched
+                matched=$(LC_ALL=C awk -F'\t' -v q="$item" '
+                    tolower($1) == tolower(q) || tolower($2) == tolower(q) || tolower($3) == tolower(q) {
+                        if ($2 != "" && $2 != "-") printf "\"%s\" <%s>\n", $2, $3
+                        else print $3
+                        exit
+                    }
+                ' "$store")
+                [[ -n "$matched" ]] && resolved="$matched"
+            fi
+            out_list+="${out_list:+, }${resolved}"
+        done
+        echo "$out_list"
+    }
+
+    __mail_contact_ls() {
+        local no_fzf=0
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --no-fzf|-l) no_fzf=1; shift ;;
+                *) shift ;;
+            esac
+        done
+
+        local store="$(__mail_contact_store_file)"
+        if [[ ! -f "$store" || ! -s "$store" ]]; then
+            __log "No contacts stored. Run 'mail contact new <id> -n <name> -e <email>'." -t info -l mail
+            return 0
+        fi
+
+        local formatted
+        formatted=$(LC_ALL=C awk -F'\t' '
+            NF >= 3 {
+                printf "[%s] %-24s <%s>   %s %s\n", $1, $2, $3, ($4 != "-" ? $4 : ""), ($5 != "-" ? "(" $5 ")" : "")
+            }
+        ' "$store" | LC_ALL=C sort)
+
+        if (( no_fzf == 1 )) || [[ ! -t 1 ]] || ! command -v fzf >/dev/null 2>&1; then
+            echo "$formatted"
+            return 0
+        fi
+
+        local fzf_out key selected cid
+        fzf_out=$(printf '%s\n' "$formatted" | fzf --expect=ctrl-s,ctrl-d \
+            --header="[ID] Name <Email> Phone (Org)  |  Enter: details  |  Ctrl-S: send email  |  Ctrl-D: delete" \
+            --prompt="Contacts > " --height=60% --layout=reverse --border)
+        [[ -z "$fzf_out" ]] && return 0
+
+        key="${fzf_out%%$'\n'*}"
+        selected="${fzf_out#*$'\n'}"
+        [[ "$key" == "$fzf_out" ]] && { key=""; selected="$fzf_out"; }
+        [[ -z "$selected" ]] && return 0
+
+        if [[ "$selected" =~ ^\[([^]]+)\] ]]; then
+            cid="${BASH_REMATCH[1]}"
+        else
+            cid="${selected%% *}"
+        fi
+
+        if [[ "$key" == "ctrl-s" ]]; then
+            __mail_email_send -T "$cid"
+        elif [[ "$key" == "ctrl-d" ]]; then
+            __mail_contact_rm "$cid"
+        else
+            __mail_contact_get "$cid"
+        fi
+    }
+
+    __mail_contact_get() {
+        local cid="${1:-}"
+        local store="$(__mail_contact_store_file)"
+        if [[ ! -f "$store" || ! -s "$store" ]]; then
+            __log "No contacts found." -t error -l mail
+            return 1
+        fi
+
+        if [[ -z "$cid" ]]; then
+            if command -v fzf >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
+                __mail_contact_ls
+                return $?
+            fi
+            __log "Usage: mail contact get <contact>" -t error -l mail
+            return 1
+        fi
+
+        LC_ALL=C awk -F'\t' -v id="$cid" '
+            tolower($1) == tolower(id) {
+                printf "Contact ID:   %s\nName:         %s\nEmail:        %s\nPhone:        %s\nOrganization: %s\nNotes:        %s\n", $1, $2, $3, $4, $5, $6
+                found = 1
+                exit
+            }
+            END { if (!found) exit 1 }
+        ' "$store" || {
+            __log "Contact '$cid' not found." -t error -l mail
+            return 1
+        }
+    }
+
+    __mail_contact_save() {
+        local mode="$1"; shift
+        local cid="" name="" email="" phone="" org="" notes=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -n|--name)  name="$2"; shift 2 ;;
+                --name=*)   name="${1#*=}"; shift ;;
+                -e|--email) email="$2"; shift 2 ;;
+                --email=*)  email="${1#*=}"; shift ;;
+                -p|--phone) phone="$2"; shift 2 ;;
+                --phone=*)  phone="${1#*=}"; shift ;;
+                -o|--org)   org="$2"; shift 2 ;;
+                --org=*)    org="${1#*=}"; shift ;;
+                -N|--notes) notes="$2"; shift 2 ;;
+                --notes=*)  notes="${1#*=}"; shift ;;
+                -*) shift ;;
+                *) [[ -z "$cid" ]] && cid="$1"; shift ;;
+            esac
+        done
+
+        local store="$(__mail_contact_store_file)"
+        if [[ -z "$cid" && -t 0 && -t 1 ]]; then
+            read -r -e -p "Contact ID: " cid </dev/tty
+        fi
+        [[ -z "$cid" ]] && { __log "Usage: mail contact $mode <contact> -n <name> -e <email> [-p <phone>] [-o <org>] [-N <notes>]" -t error -l mail; return 1; }
+
+        local cur_row=""
+        if [[ -f "$store" ]]; then
+            cur_row=$(LC_ALL=C awk -F'\t' -v id="$cid" 'tolower($1) == tolower(id) { print $0; exit }' "$store")
+        fi
+
+        if [[ "$mode" == "new" && -n "$cur_row" ]]; then
+            __log "Contact '$cid' already exists. Use 'mail contact set $cid'." -t error -l mail
+            return 1
+        elif [[ "$mode" == "set" && -z "$cur_row" ]]; then
+            __log "Contact '$cid' not found. Use 'mail contact new $cid'." -t error -l mail
+            return 1
+        fi
+
+        if [[ -n "$cur_row" ]]; then
+            local _ c_name c_email c_phone c_org c_notes
+            IFS=$'\t' read -r _ c_name c_email c_phone c_org c_notes <<< "$cur_row"
+            [[ -z "$name" ]]  && name="$c_name"
+            [[ -z "$email" ]] && email="$c_email"
+            [[ -z "$phone" ]] && phone="$c_phone"
+            [[ -z "$org" ]]   && org="$c_org"
+            [[ -z "$notes" ]] && notes="$c_notes"
+        fi
+
+        if [[ -t 0 && -t 1 ]]; then
+            [[ -z "$name" ]]  && read -r -e -p "Name: " name </dev/tty
+            [[ -z "$email" ]] && read -r -e -p "Email: " email </dev/tty
+        fi
+
+        if [[ -z "$name" || -z "$email" ]]; then
+            __log "Contact requires both --name (-n) and --email (-e)." -t error -l mail
+            return 1
+        fi
+
+        name="${name//$'\t'/ }"; email="${email//$'\t'/ }"
+        phone="${phone:-"-"}"; org="${org:-"-"}"; notes="${notes:-"-"}"
+
+        local tmp="${store}.tmp"
+        if [[ -f "$store" ]]; then
+            LC_ALL=C awk -F'\t' -v id="$cid" 'tolower($1) != tolower(id) { print $0 }' "$store" > "$tmp"
+        else
+            : > "$tmp"
+        fi
+        printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$cid" "$name" "$email" "$phone" "$org" "$notes" >> "$tmp"
+        mv "$tmp" "$store"
+        __log "Contact '$cid' ($name <$email>) saved." -t success -l mail
+    }
+
+    __mail_contact_rm() {
+        local cid="${1:-}"
+        local store="$(__mail_contact_store_file)"
+        [[ ! -f "$store" ]] && { __log "No contacts found." -t error -l mail; return 1; }
+
+        if [[ -z "$cid" ]] && command -v fzf >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
+            local sel
+            sel=$(__mail_contact_ls --no-fzf | fzf --header="Select contact to REMOVE" --prompt="Remove Contact > " --height=40% --layout=reverse --border)
+            [[ -z "$sel" ]] && return 0
+            if [[ "$sel" =~ ^\[([^]]+)\] ]]; then cid="${BASH_REMATCH[1]}"; else cid="${sel%% *}"; fi
+        fi
+        [[ -z "$cid" ]] && { __log "Usage: mail contact rm <contact>" -t error -l mail; return 1; }
+
+        local tmp="${store}.tmp"
+        LC_ALL=C awk -F'\t' -v id="$cid" 'tolower($1) != tolower(id) { print $0 }' "$store" > "$tmp"
+        mv "$tmp" "$store"
+        __log "Contact '$cid' removed." -t success -l mail
+    }
+
+    __mail_contact() {
+        local sub="${1:-ls}"; shift || true
+        case "$sub" in
+            ls|list)        __mail_contact_ls "$@" ;;
+            get|show)       __mail_contact_get "$@" ;;
+            new|add)        __mail_contact_save "new" "$@" ;;
+            set|edit|mod)   __mail_contact_save "set" "$@" ;;
+            rm|del|delete)  __mail_contact_rm "$@" ;;
+            *)              __mail_contact_get "$sub" "$@" ;;
+        esac
+    }
+
+    # =========================================================================
+    # LOCAL DRAFTS MANAGER ('mail drafts <ls|get|new|edit|send|rm>')
+    # =========================================================================
+    __mail_drafts_dir() {
+        local dir="${XDG_DATA_HOME:-$HOME/.local/share}/omni/mail/drafts"
+        mkdir -p "$dir"
+        echo "$dir"
+    }
+
+    __mail_drafts_store_file() {
+        local dir="${XDG_DATA_HOME:-$HOME/.local/share}/omni/mail"
+        mkdir -p "$dir"
+        echo "$dir/drafts.tsv"
+    }
+
+    __mail_drafts_list_ids() {
+        local store="$(__mail_drafts_store_file)"
+        [[ ! -f "$store" ]] && return 0
+        LC_ALL=C awk -F'\t' 'NF >= 5 { print $1 }' "$store"
+    }
+
+    __mail_drafts_save_entry() {
+        local did="$1" acc="$2" to="$3" cc="$4" bcc="$5" subj="$6" att_csv="$7" body="$8"
+        local store="$(__mail_drafts_store_file)"
+        local ddir="$(__mail_drafts_dir)"
+        [[ -z "$did" ]] && did="draft_$(date +%s)_$$"
+
+        local dfile="${ddir}/${did}.eml"
+        {
+            printf "Account: %s\n" "$acc"
+            printf "To: %s\n" "$to"
+            printf "Cc: %s\n" "$cc"
+            printf "Bcc: %s\n" "$bcc"
+            printf "Subject: %s\n" "$subj"
+            printf "Attach: %s\n" "$att_csv"
+            printf "\n%s\n" "$body"
+        } > "$dfile"
+
+        local date_str
+        printf -v date_str "%(%Y-%m-%d %H:%M)T" -1
+        to="${to//$'\t'/ }"; subj="${subj//$'\t'/ }"; att_csv="${att_csv//$'\t'/ }"
+
+        local tmp="${store}.tmp"
+        if [[ -f "$store" ]]; then
+            LC_ALL=C awk -F'\t' -v id="$did" '$1 != id { print $0 }' "$store" > "$tmp"
+        else
+            : > "$tmp"
+        fi
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$did" "$date_str" "$acc" "${to:--}" "${subj:-(No Subject)}" "${att_csv:--}" "$dfile" >> "$tmp"
+        mv "$tmp" "$store"
+        __log "Saved draft '$did' (${subj:-(No Subject)})." -t success -l mail
+    }
+
+    __mail_drafts_ls() {
+        local no_fzf=0
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --no-fzf|-l) no_fzf=1; shift ;;
+                *) shift ;;
+            esac
+        done
+
+        local store="$(__mail_drafts_store_file)"
+        if [[ ! -f "$store" || ! -s "$store" ]]; then
+            __log "No local drafts saved. Use 'mail drafts new' or choose '[d]raft' when sending an email." -t info -l mail
+            return 0
+        fi
+
+        local formatted
+        formatted=$(LC_ALL=C awk -F'\t' '
+            NF >= 6 {
+                att_badge = ($6 != "" && $6 != "-" ? " [att]" : "")
+                printf "[%s] (%s) [%s] %-36.36s -> %s%s\n", $1, $2, $3, $5, $4, att_badge
+            }
+        ' "$store" | LC_ALL=C sort -r)
+
+        if (( no_fzf == 1 )) || [[ ! -t 1 ]] || ! command -v fzf >/dev/null 2>&1; then
+            echo "$formatted"
+            return 0
+        fi
+
+        local fzf_out key selected did
+        fzf_out=$(printf '%s\n' "$formatted" | fzf -m --expect=ctrl-e,ctrl-s,ctrl-d \
+            --header="[ID] (Date) [Account] Subject -> To  |  Enter:view  Ctrl-E:edit  Ctrl-S:send  Ctrl-D:delete" \
+            --prompt="Drafts > " --height=60% --layout=reverse --border)
+        [[ -z "$fzf_out" ]] && return 0
+
+        key="${fzf_out%%$'\n'*}"
+        selected="${fzf_out#*$'\n'}"
+        [[ "$key" == "$fzf_out" ]] && { key=""; selected="$fzf_out"; }
+        [[ -z "$selected" ]] && return 0
+
+        local -a dids=()
+        local line
+        while IFS= read -r line; do
+            [[ "$line" =~ ^\[([^]]+)\] ]] && dids+=("${BASH_REMATCH[1]}")
+        done <<< "$selected"
+        did="${dids[0]}"
+
+        if [[ "$key" == "ctrl-e" ]]; then
+            __mail_drafts_edit "$did"
+        elif [[ "$key" == "ctrl-s" ]]; then
+            __mail_drafts_send "$did"
+        elif [[ "$key" == "ctrl-d" ]]; then
+            __mail_drafts_rm "${dids[@]}"
+        else
+            __mail_drafts_get "$did"
+        fi
+    }
+
+    __mail_drafts_get() {
+        local did="${1:-}"
+        local store="$(__mail_drafts_store_file)"
+        if [[ ! -f "$store" || ! -s "$store" ]]; then
+            __log "No local drafts found." -t error -l mail
+            return 1
+        fi
+
+        if [[ -z "$did" ]]; then
+            __mail_drafts_ls
+            return $?
+        fi
+
+        local dfile
+        dfile=$(LC_ALL=C awk -F'\t' -v id="$did" '$1 == id { print $7; exit }' "$store")
+        if [[ -z "$dfile" || ! -f "$dfile" ]]; then
+            __log "Draft '$did' not found." -t error -l mail
+            return 1
+        fi
+
+        LC_ALL=C awk '
+            BEGIN { in_hdr = 1 }
+            in_hdr && /^$/ {
+                in_hdr = 0
+                print "------------------------------------------------------------------------"
+                next
+            }
+            in_hdr { printf "\033[1;33m%s\033[0m\n", $0; next }
+            { print $0 }
+        ' "$dfile" | __mail_display_stream
+    }
+
+    __mail_drafts_edit() {
+        local did="${1:-}"
+        local store="$(__mail_drafts_store_file)"
+        [[ ! -f "$store" || ! -s "$store" ]] && { __log "No drafts to edit." -t error -l mail; return 1; }
+
+        if [[ -z "$did" ]] && command -v fzf >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
+            local sel
+            sel=$(__mail_drafts_ls --no-fzf | fzf --header="Select draft to EDIT" --prompt="Edit Draft > " --height=45% --layout=reverse --border)
+            [[ -z "$sel" ]] && return 0
+            [[ "$sel" =~ ^\[([^]]+)\] ]] && did="${BASH_REMATCH[1]}"
+        fi
+        [[ -z "$did" ]] && { __log "Usage: mail drafts edit <draft_id>" -t error -l mail; return 1; }
+
+        local dfile
+        dfile=$(LC_ALL=C awk -F'\t' -v id="$did" '$1 == id { print $7; exit }' "$store")
+        [[ -z "$dfile" || ! -f "$dfile" ]] && { __log "Draft '$did' not found." -t error -l mail; return 1; }
+
+        "${EDITOR:-vim}" "$dfile" </dev/tty >/dev/tty
+
+        local acc="" to="" cc="" bcc="" subj="" att="" body=""
+        IFS=$'\x1f' read -r acc to cc bcc subj att body < <(LC_ALL=C awk '
+            BEGIN { in_h = 1 }
+            in_h && /^$/ { in_h = 0; next }
+            in_h {
+                low = tolower($0)
+                val = $0; sub(/^[^:]+:[ \t]*/, "", val)
+                if (low ~ /^account:/) acc = val
+                else if (low ~ /^to:/) to = val
+                else if (low ~ /^cc:/) cc = val
+                else if (low ~ /^bcc:/) bcc = val
+                else if (low ~ /^subject:/) subj = val
+                else if (low ~ /^attach:/) att = val
+                next
+            }
+            { body = (body == "" ? $0 : body "\n" $0) }
+            END {
+                printf "%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s", acc, to, cc, bcc, subj, att, body
+            }
+        ' "$dfile")
+
+        __mail_drafts_save_entry "$did" "$acc" "$to" "$cc" "$bcc" "$subj" "$att" "$body"
+    }
+
+    __mail_drafts_send() {
+        local did="" acc_override=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -a|--account) acc_override="$2"; shift 2 ;;
+                --account=*)  acc_override="${1#*=}"; shift ;;
+                -*) shift ;;
+                *) [[ -z "$did" ]] && did="$1"; shift ;;
+            esac
+        done
+
+        local store="$(__mail_drafts_store_file)"
+        [[ ! -f "$store" || ! -s "$store" ]] && { __log "No drafts available to send." -t error -l mail; return 1; }
+
+        if [[ -z "$did" ]] && command -v fzf >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
+            local sel
+            sel=$(__mail_drafts_ls --no-fzf | fzf --header="Select draft to SEND" --prompt="Send Draft > " --height=45% --layout=reverse --border)
+            [[ -z "$sel" ]] && return 0
+            [[ "$sel" =~ ^\[([^]]+)\] ]] && did="${BASH_REMATCH[1]}"
+        fi
+        [[ -z "$did" ]] && { __log "Usage: mail drafts send [<draft_id>] [-a <account>]" -t error -l mail; return 1; }
+
+        local dfile
+        dfile=$(LC_ALL=C awk -F'\t' -v id="$did" '$1 == id { print $7; exit }' "$store")
+        [[ -z "$dfile" || ! -f "$dfile" ]] && { __log "Draft '$did' not found." -t error -l mail; return 1; }
+
+        local acc="" to="" cc="" bcc="" subj="" att="" body_tmp
+        body_tmp="$(mktemp "${TMPDIR:-/tmp}/omni_draft_body_XXXXXX.txt")"
+        IFS=$'\x1f' read -r acc to cc bcc subj att < <(LC_ALL=C awk -v bfile="$body_tmp" '
+            BEGIN { in_h = 1 }
+            in_h && /^$/ { in_h = 0; next }
+            in_h {
+                low = tolower($0)
+                val = $0; sub(/^[^:]+:[ \t]*/, "", val)
+                if (low ~ /^account:/) acc = val
+                else if (low ~ /^to:/) to = val
+                else if (low ~ /^cc:/) cc = val
+                else if (low ~ /^bcc:/) bcc = val
+                else if (low ~ /^subject:/) subj = val
+                else if (low ~ /^attach:/) att = val
+                next
+            }
+            { print $0 > bfile }
+            END {
+                close(bfile)
+                printf "%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s", acc, to, cc, bcc, subj, att
+            }
+        ' "$dfile")
+
+        [[ -n "$acc_override" ]] && acc="$acc_override"
+        local -a send_args=(-a "$acc" -T "$to" -s "$subj" "$body_tmp")
+        [[ -n "$cc" && "$cc" != "-" ]]   && send_args+=(-c "$cc")
+        [[ -n "$bcc" && "$bcc" != "-" ]] && send_args+=(-B "$bcc")
+        if [[ -n "$att" && "$att" != "-" ]]; then
+            local IFS=',' afile
+            for afile in $att; do
+                afile="${afile#"${afile%%[![:space:]]*}"}"
+                afile="${afile%"${afile##*[![:space:]]}"}"
+                [[ -n "$afile" ]] && send_args+=(-A "$afile")
+            done
+        fi
+
+        if __mail_email_send "${send_args[@]}"; then
+            rm -f "$body_tmp"
+            __mail_drafts_rm "$did" -y >/dev/null 2>&1
+        else
+            rm -f "$body_tmp"
+            return 1
+        fi
+    }
+
+    __mail_drafts_rm() {
+        local auto_yes=0
+        local -a dids=()
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -y|--yes) auto_yes=1; shift ;;
+                -*) shift ;;
+                *) dids+=("$1"); shift ;;
+            esac
+        done
+
+        local store="$(__mail_drafts_store_file)"
+        [[ ! -f "$store" || ! -s "$store" ]] && { __log "No drafts found." -t error -l mail; return 1; }
+
+        if (( ${#dids[@]} == 0 )) && command -v fzf >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
+            local sel line
+            sel=$(__mail_drafts_ls --no-fzf | fzf -m --header="Select draft(s) to DELETE (Tab to mark multiple)" --prompt="Delete Draft > " --height=45% --layout=reverse --border)
+            [[ -z "$sel" ]] && return 0
+            while IFS= read -r line; do
+                [[ "$line" =~ ^\[([^]]+)\] ]] && dids+=("${BASH_REMATCH[1]}")
+            done <<< "$sel"
+        fi
+        (( ${#dids[@]} == 0 )) && { __log "Usage: mail drafts rm <draft_id>..." -t error -l mail; return 1; }
+
+        if (( auto_yes == 0 )) && [[ -t 0 && -t 1 ]]; then
+            local ans=""
+            read -r -e -p "Delete ${#dids[@]} draft(s) [${dids[*]}]? [y/N] " ans </dev/tty
+            case "$ans" in
+                [Yy]*) ;;
+                *) __log "Draft deletion cancelled." -t info -l mail; return 0 ;;
+            esac
+        fi
+
+        local ddir="$(__mail_drafts_dir)"
+        local id
+        for id in "${dids[@]}"; do
+            rm -f "${ddir}/${id}.eml" 2>/dev/null
+        done
+
+        local OIFS="$IFS"; IFS=','; local del_csv="${dids[*]}"; IFS="$OIFS"
+        LC_ALL=C awk -F'\t' -v del_csv="$del_csv" '
+            BEGIN {
+                n = split(del_csv, a, ",")
+                for (i = 1; i <= n; i++) del[a[i]] = 1
+            }
+            !($1 in del) { print $0 }
+        ' "$store" > "${store}.tmp" && mv "${store}.tmp" "$store"
+        __log "Removed draft(s): ${dids[*]}." -t success -l mail
+    }
+
+    __mail_drafts() {
+        local sub="${1:-ls}"; shift || true
+        case "$sub" in
+            ls|list)        __mail_drafts_ls "$@" ;;
+            get|show|read)  __mail_drafts_get "$@" ;;
+            new|add|create) __mail_email_send --draft "$@" ;;
+            edit|set|mod)   __mail_drafts_edit "$@" ;;
+            send|publish)   __mail_drafts_send "$@" ;;
+            rm|del|delete)  __mail_drafts_rm "$@" ;;
+            *)              __mail_drafts_get "$sub" "$@" ;;
+        esac
+    }
+
+    # =========================================================================
+    # LOCAL DISK CACHE ENGINE (Incremental Delta TSV + Raw & HTML/Text Cache)
+    # =========================================================================
+    __mail_cache_dir() {
+        local dir="${XDG_CACHE_HOME:-$HOME/.cache}/omni/mail"
+        mkdir -p "$dir/bodies" "$dir/raw"
+        echo "$dir"
+    }
+
+    __mail_cache_file() {
+        local acc="$1" folder="${2:-INBOX}"
+        local safe_folder="${folder//[^a-zA-Z0-9._-]/_}"
+        echo "$(__mail_cache_dir)/${acc}_${safe_folder}.tsv"
+    }
+
+    __mail_body_cache_file() {
+        local acc="$1" folder="${2:-INBOX}" msg_id="$3" ext="${4:-html}"
+        local safe_folder="${folder//[^a-zA-Z0-9._-]/_}"
+        echo "$(__mail_cache_dir)/bodies/${acc}_${safe_folder}_${msg_id}.${ext}"
+    }
+
+    __mail_raw_cache_file() {
+        local acc="$1" folder="${2:-INBOX}" msg_id="$3"
+        local safe_folder="${folder//[^a-zA-Z0-9._-]/_}"
+        echo "$(__mail_cache_dir)/raw/${acc}_${safe_folder}_${msg_id}.eml"
+    }
+
+    __mail_cache_clear() {
+        local acc="${1:-}"
+        local cdir="$(__mail_cache_dir)"
+        if [[ -n "$acc" ]]; then
+            rm -f "$cdir/${acc}_"*.tsv "$cdir/bodies/${acc}_"* "$cdir/raw/${acc}_"*.eml 2>/dev/null
+        else
+            rm -f "$cdir/"*.tsv "$cdir/bodies/"* "$cdir/raw/"*.eml 2>/dev/null
+        fi
+    }
+
+    __mail_cache_has_valid_rows() {
+        local cfile="$1"
+        [[ -f "$cfile" && -s "$cfile" ]] || return 1
+        LC_ALL=C awk -F'\t' 'NF >= 5 && $1 ~ /^[0-9]+$/ { found = 1; exit } END { exit !found }' "$cfile"
+    }
+
+    __mail_cache_remove_ids() {
+        local acc="$1" folder="$2"; shift 2
+        local -a del_ids=("$@")
+        local cfile
+        cfile="$(__mail_cache_file "$acc" "$folder")"
+
+        local id
+        for id in "${del_ids[@]}"; do
+            rm -f "$(__mail_body_cache_file "$acc" "$folder" "$id" "html")" \
+                  "$(__mail_body_cache_file "$acc" "$folder" "$id" "txt")" \
+                  "$(__mail_raw_cache_file "$acc" "$folder" "$id")" 2>/dev/null
+        done
+
+        if [[ -f "$cfile" ]]; then
+            local OIFS="$IFS"; IFS=','; local del_csv="${del_ids[*]}"; IFS="$OIFS"
+            LC_ALL=C awk -F'\t' -v del_csv="$del_csv" '
+                BEGIN {
+                    n = split(del_csv, arr, ",")
+                    for (i = 1; i <= n; i++) is_del[arr[i]] = 1
+                }
+                !($1 in is_del) { print $0 }
+            ' "$cfile" > "${cfile}.tmp" && mv "${cfile}.tmp" "$cfile"
+        fi
+    }
+
+    __mail_format_cache_rows() {
+        local cfile="$1" max="${2:-50}" rev="${3:-0}" f_flag="${4:-}" f_title="${5:-}" f_from="${6:-}"
+        [[ ! -f "$cfile" || ! -s "$cfile" ]] && return 1
+
+        LC_ALL=C awk -F'\t' \
+            -v max="$max" \
+            -v rev="$rev" \
+            -v f_flag="$f_flag" \
+            -v f_title="${f_title,,}" \
+            -v f_from="${f_from,,}" '
+            NF >= 5 && $1 ~ /^[0-9]+$/ {
+                id = $1; date = $2; flag = $3; subj = $4; from = $5
+                if (f_flag == "SEEN" && flag != "R") next
+                if (f_flag == "UNSEEN" && flag != "U") next
+                if (f_title != "" && index(tolower(subj), f_title) == 0) next
+                if (f_from != "" && index(tolower(from), f_from) == 0) next
+                rows[++count] = sprintf("%-6s %-19s [%s] %-44.44s   %s", "[" id "]", "(" date ")", flag, subj, from)
+            }
+            END {
+                if (count == 0) exit 1
+                if (rev == 1) {
+                    start = (max > 0 && count > max) ? count - max + 1 : 1
+                    for (i = start; i <= count; i++) print rows[i]
+                } else {
+                    limit = (max > 0 && count > max) ? count - max + 1 : 1
+                    for (i = count; i >= limit; i--) print rows[i]
+                }
+            }
+        ' "$cfile"
+    }
+
+    # =========================================================================
+    # CORE IMAP/SMTP ENGINE & EMAIL COMMANDS ('mail email <ls|get|attach|send|mv|cp|rm>')
+    # =========================================================================
+    __mail_curl_auth_args() {
+        local acc="$1"
+        local user pass token
+        user="$(__mail_get_conf "$acc" user)"
+        pass="$(__mail_get_conf "$acc" pass)"
+        token="$(__mail_get_conf "$acc" token)"
+
+        MAIL_CURL_AUTH=()
+        if [[ -n "$token" ]]; then
+            MAIL_CURL_AUTH=(--user "$user" --oauth2-bearer "$token")
+        elif [[ -n "$user" && -n "$pass" ]]; then
+            MAIL_CURL_AUTH=(--user "${user}:${pass}")
+        else
+            __log "Credentials missing for account '$acc'. Run 'mail account set $acc -P <pass>'." -t error -l mail
+            return 1
+        fi
+    }
+
+    __mail_imap_sync_cache() {
+        local acc="$1" folder="$2" max="${3:-50}"
+        local imap enc_folder cfile
+        imap="$(__mail_norm_url imap "$(__mail_get_conf "$acc" imap)")"
+        enc_folder="$(__mail_urlencode_folder "$folder")"
+        cfile="$(__mail_cache_file "$acc" "$folder")"
+        __mail_curl_auth_args "$acc" || return 1
+
+        if [[ -f "$cfile" ]] && ! __mail_cache_has_valid_rows "$cfile"; then
+            rm -f "$cfile"
+        fi
+
+        local search_all_resp unseen_resp
+        search_all_resp=$(curl -fsSL --ssl-reqd "${MAIL_CURL_AUTH[@]}" --url "${imap}/${enc_folder}?ALL" 2>/dev/null | tr -d '\r') || {
+            __log "IMAP connection failed on '$acc' (${imap}/${folder})." -t error -l mail
+            return 1
+        }
+        unseen_resp=$(curl -fsSL --ssl-reqd "${MAIL_CURL_AUTH[@]}" --url "${imap}/${enc_folder}?UNSEEN" 2>/dev/null | tr -d '\r') || true
+
+        local -a all_ids=()
+        read -ra all_ids < <(sed -n 's/^\* SEARCH //p' <<< "$search_all_resp")
+        local total=${#all_ids[@]}
+        if (( total == 0 )); then
+            : > "$cfile"
+            return 0
+        fi
+
+        local unseen_str=" $(sed -n 's/^\* SEARCH //p' <<< "$unseen_resp") "
+
+        local start_idx=0
+        (( max > 0 && total > max )) && start_idx=$(( total - max ))
+        local -a target_ids=("${all_ids[@]:$start_idx}")
+
+        declare -A cached_map=()
+        local highest_remote="${all_ids[$((total - 1))]}"
+        local highest_cached=0
+        if [[ -f "$cfile" && -s "$cfile" ]]; then
+            local cid
+            while IFS=$'\t' read -r cid _; do
+                if [[ "$cid" =~ ^[0-9]+$ ]]; then
+                    cached_map["$cid"]=1
+                    (( cid > highest_cached )) && highest_cached=$cid
+                fi
+            done < "$cfile"
+        fi
+
+        if (( highest_cached > highest_remote )); then
+            rm -f "$cfile"
+            cached_map=()
+        fi
+
+        local -a missing_ids=()
+        local tid
+        for tid in "${target_ids[@]}"; do
+            if [[ -z "${cached_map[$tid]:-}" ]]; then
+                missing_ids+=("$tid")
+            fi
+        done
+
+        local new_rows=""
+        if (( ${#missing_ids[@]} > 0 )); then
+            local -a curl_urls=()
+            for tid in "${missing_ids[@]}"; do
+                curl_urls+=(--url "${imap}/${enc_folder};MAILINDEX=${tid};SECTION=HEADER.FIELDS%20(FROM%20DATE%20SUBJECT)")
+            done
+
+            local raw_headers
+            raw_headers=$(curl -fsSL --ssl-reqd "${MAIL_CURL_AUTH[@]}" \
+                -w "\n___OMNI_MSG_END___\n" \
+                "${curl_urls[@]}" 2>/dev/null | tr -d '\r')
+
+            local OIFS="$IFS"; IFS=','; local id_csv="${missing_ids[*]}"; IFS="$OIFS"
+
+            new_rows=$(LC_ALL=C awk -v id_csv="$id_csv" -v unseen="$unseen_str" '
+                BEGIN {
+                    split(id_csv, id_arr, ",")
+                    idx = 1
+                    cur_hdr = ""; from = ""; subj = ""; date = ""
+                }
+                function clean_sender(s,    n, p) {
+                    gsub(/^[ \t"]+|[ \t"]+$/, "", s)
+                    if (s ~ /^<[^>]+>$/) {
+                        sub(/^</, "", s); sub(/>$/, "", s)
+                        return s
+                    }
+                    if (match(s, /<[^>]+>/)) {
+                        n = substr(s, RSTART - 1 > 0 ? 1 : 1, RSTART - 1)
+                        gsub(/^[ \t"]+|[ \t"]+$/, "", n)
+                        if (n != "") return n
+                        p = substr(s, RSTART + 1, RLENGTH - 2)
+                        return p
+                    }
+                    return (s != "" ? s : "Unknown")
+                }
+                /^___OMNI_MSG_END___$/ {
+                    id = id_arr[idx++]
+                    if (id != "") {
+                        flag = (index(unseen, " " id " ") > 0) ? "U" : "R"
+                        from = clean_sender(from)
+                        if (subj == "") subj = "(No Subject)"
+                        d = date
+                        sub(/^[A-Za-z]+,[ \t]*/, "", d)
+                        if (match(d, /^[0-9]{1,2}[ \t]+[A-Za-z]{3}[ \t]+[0-9]{4}[ \t]+[0-9]{2}:[0-9]{2}/)) {
+                            d = substr(d, RSTART, RLENGTH)
+                            if (d ~ /^[0-9] /) d = "0" d
+                        } else if (d == "") {
+                            d = "N/A"
+                        } else {
+                            d = substr(d, 1, 17)
+                        }
+                        gsub(/\t/, " ", subj); gsub(/\t/, " ", from)
+                        printf "%s\t%s\t%s\t%s\t%s\n", id, d, flag, subj, from
+                    }
+                    cur_hdr = ""; from = ""; subj = ""; date = ""
+                    next
+                }
+                /^[ \t]+/ {
+                    s = $0; sub(/^[ \t]+/, " ", s)
+                    if (cur_hdr == "from") from = from s
+                    else if (cur_hdr == "subj") subj = subj s
+                    else if (cur_hdr == "date") date = date s
+                    next
+                }
+                /^[Ff][Rr][Oo][Mm]:/ {
+                    s = $0; sub(/^[Ff][Rr][Oo][Mm]:[ \t]*/, "", s)
+                    from = s; cur_hdr = "from"; next
+                }
+                /^[Ss][Uu][Bb][Jj][Ee][Cc][Tt]:/ {
+                    s = $0; sub(/^[Ss][Uu][Bb][Jj][Ee][Cc][Tt]:[ \t]*/, "", s)
+                    subj = s; cur_hdr = "subj"; next
+                }
+                /^[Dd][Aa][Tt][Ee]:/ {
+                    s = $0; sub(/^[Dd][Aa][Tt][Ee]:[ \t]*/, "", s)
+                    date = s; cur_hdr = "date"; next
+                }
+                { cur_hdr = "" }
+            ' <<< "$raw_headers" | __mail_decode_mime)
+        fi
+
+        local OIFS="$IFS"; IFS=','; local valid_csv="${all_ids[*]}"; IFS="$OIFS"
+        {
+            [[ -f "$cfile" ]] && cat "$cfile"
+            [[ -n "$new_rows" ]] && printf '%s\n' "$new_rows"
+        } | LC_ALL=C awk -F'\t' -v OFS='\t' -v unseen="$unseen_str" -v valid_csv="$valid_csv" '
+            BEGIN {
+                n = split(valid_csv, v_arr, ",")
+                for (i = 1; i <= n; i++) is_valid[v_arr[i]] = 1
+            }
+            NF >= 5 && ($1 in is_valid) {
+                $3 = (index(unseen, " " $1 " ") > 0) ? "U" : "R"
+                row[$1] = $0
+            }
+            END {
+                for (k in row) print row[k]
+            }
+        ' | LC_ALL=C sort -n -k1,1 > "${cfile}.tmp" && mv "${cfile}.tmp" "$cfile"
+    }
+
+    __mail_imap_list() {
+        local acc="$1" folder="$2" search_cmd="$3" max="$4" reverse="$5" refresh="${6:-0}"
+        local f_flag="${7:-}" f_title="${8:-}" f_from="${9:-}"
+        local cfile
+        cfile="$(__mail_cache_file "$acc" "$folder")"
+
+        if (( refresh == 1 )) || [[ ! -f "$cfile" ]]; then
+            __mail_imap_sync_cache "$acc" "$folder" "$max" || return 1
+        fi
+
+        if ! __mail_cache_has_valid_rows "$cfile"; then
+            echo "No emails found in $acc ($folder)."
+            return 0
+        fi
+
+        __mail_format_cache_rows "$cfile" "$max" "$reverse" "$f_flag" "$f_title" "$f_from" || {
+            echo "No emails matching criteria in $acc ($folder)."
+            return 0
+        }
+    }
+
+    __mail_email_ls() {
+        local acc="" folder="" filter_flag="" filter_title="" filter_from="" max=50 reverse=0 no_fzf=0 refresh=0
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -a|--account)            acc="$2"; shift 2 ;;
+                --account=*)             acc="${1#*=}"; shift ;;
+                -F|--folder)             folder="$2"; shift 2 ;;
+                --folder=*)              folder="${1#*=}"; shift ;;
+                -r|--read)               filter_flag="SEEN"; shift ;;
+                -u|--unread)             filter_flag="UNSEEN"; shift ;;
+                -t|--title|-s|--subject) filter_title="$2"; shift 2 ;;
+                --title=*|--subject=*)   filter_title="${1#*=}"; shift ;;
+                -f|--from)               filter_from="$2"; shift 2 ;;
+                --from=*)                filter_from="${1#*=}"; shift ;;
+                -n|--max)                max="$2"; shift 2 ;;
+                --max=*)                 max="${1#*=}"; shift ;;
+                -R|--reverse)            reverse=1; shift ;;
+                -U|--refresh|--sync)     refresh=1; shift ;;
+                --no-fzf|-l)             no_fzf=1; shift ;;
+                *) shift ;;
+            esac
+        done
+
+        acc="$(__mail_resolve_account "$acc")" || return 1
+        [[ -z "$folder" ]] && folder="$(__mail_get_conf "$acc" folder)"
+        [[ -z "$folder" ]] && folder="INBOX"
+        local prov="$(__mail_get_conf "$acc" provider)"
+
+        local out
+        out="$(__mail_call_provider "$prov" list "$acc" "$folder" "SEARCH ALL" "$max" "$reverse" "$refresh" "$filter_flag" "$filter_title" "$filter_from")" || return 1
+
+        if [[ -z "$out" || "$out" == "No "* ]]; then
+            echo "${out:-No emails found.}"
+            return 0
+        fi
+
+        if (( no_fzf == 1 )) || [[ ! -t 1 ]] || ! command -v fzf >/dev/null 2>&1; then
+            echo "$out"
+            return 0
+        fi
+
+        local fzf_out key selected
+        fzf_out=$(printf '%s\n' "$out" | fzf -m --expect=ctrl-d,ctrl-r,ctrl-f,ctrl-o,ctrl-a \
+            --header="$(printf '%-6s %-19s %s %-44s   %s' '[ID]' '(Date)' '[S]' 'Subject' 'From')  |  Enter:read  Ctrl-A:attach  Ctrl-F:folder  Ctrl-O:move  Ctrl-R:sync  Ctrl-D:del" \
+            --prompt="[$acc:$folder] > " --height=65% --layout=reverse --border)
+        [[ -z "$fzf_out" ]] && return 0
+
+        key="${fzf_out%%$'\n'*}"
+        selected="${fzf_out#*$'\n'}"
+        [[ "$key" == "$fzf_out" ]] && { key=""; selected="$fzf_out"; }
+
+        if [[ "$key" == "ctrl-r" ]]; then
+            __mail_email_ls -a "$acc" -F "$folder" -n "$max" -U
+            return $?
+        elif [[ "$key" == "ctrl-f" ]]; then
+            local next_fld
+            next_fld="$(__mail_select_folder_interactive "$acc" "[$acc] Switch Folder > ")" || return 0
+            __mail_email_ls -a "$acc" -F "$next_fld" -n "$max"
+            return $?
+        fi
+
+        [[ -z "$selected" ]] && return 0
+
+        local -a msg_ids=()
+        local line
+        while IFS= read -r line; do
+            if [[ "$line" =~ ^\[([0-9]+)\] ]]; then
+                msg_ids+=("${BASH_REMATCH[1]}")
+            fi
+        done <<< "$selected"
+
+        if [[ "$key" == "ctrl-d" ]]; then
+            __mail_email_rm "${msg_ids[@]}" -a "$acc" -F "$folder"
+            return $?
+        elif [[ "$key" == "ctrl-o" ]]; then
+            __mail_email_mv "${msg_ids[@]}" -a "$acc" -F "$folder"
+            return $?
+        elif [[ "$key" == "ctrl-a" ]]; then
+            __mail_email_attach "${msg_ids[0]}" -a "$acc" -F "$folder"
+            return $?
+        fi
+
+        __mail_email_get "${msg_ids[0]}" -a "$acc" -F "$folder"
+    }
+
+    __mail_fetch_raw_eml() {
+        local acc="$1" folder="$2" msg_id="$3"
+        local rcache
+        rcache="$(__mail_raw_cache_file "$acc" "$folder" "$msg_id")"
+        if [[ -f "$rcache" && -s "$rcache" ]]; then
+            return 0
+        fi
+
+        local imap enc_folder
+        imap="$(__mail_norm_url imap "$(__mail_get_conf "$acc" imap)")"
+        enc_folder="$(__mail_urlencode_folder "$folder")"
+        __mail_curl_auth_args "$acc" || return 1
+
+        curl -fsSL --ssl-reqd "${MAIL_CURL_AUTH[@]}" --url "${imap}/${enc_folder};MAILINDEX=${msg_id}" 2>/dev/null | tr -d '\r' > "${rcache}.tmp" || {
+            rm -f "${rcache}.tmp"
+            __log "Failed to fetch email '$msg_id' from '$acc' ($folder)." -t error -l mail
+            return 1
+        }
+        mv "${rcache}.tmp" "$rcache"
+    }
+
+    # Pure AWK MIME parser:
+    #   mode="render_html" -> outputs a complete UTF-8 HTML document (table headers + HTML body or auto-linked <pre> plain body) for w3m
+    #   mode="render_text" -> outputs ANSI headers + plain text body for non-w3m / piped stdout
+    #   mode="list_att"    -> lists attachments
+    #   mode="extract_att" -> decodes attachment #target_idx to out_file
+    __mail_parse_mime_eml() {
+        local eml_file="$1" mode="${2:-render_html}" target_idx="${3:-0}" out_file="${4:-}"
+        LC_ALL=C awk -v mode="$mode" -v target_idx="$target_idx" -v out_file="$out_file" '
+            BEGIN {
+                b64_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+                for (i = 1; i <= 64; i++) b64_map[substr(b64_chars, i, 1)] = i - 1
+                for (i = 0; i < 16; i++) {
+                    hex_map[sprintf("%x", i)] = i
+                    hex_map[sprintf("%X", i)] = i
+                }
+                in_main_hdr = 1
+                in_part_hdr = 0
+                cur_hdr = ""
+                main_ct = "text/plain"; main_cte = ""; main_disp = ""
+                part_ct = "text/plain"; part_cte = ""; part_disp = ""
+                att_count = 0
+                b_count = 0
+                in_preamble = 0
+            }
+            function html_esc(s) {
+                gsub(/&/, "\\&amp;", s)
+                gsub(/</, "\\&lt;", s)
+                gsub(/>/, "\\&gt;", s)
+                gsub(/"/, "\\&quot;", s)
+                return s
+            }
+            function decode_qp(s, is_hdr,    out, i, n, c, h1, h2) {
+                if (is_hdr) gsub(/_/, " ", s)
+                else gsub(/=[ \t]*\n/, "", s)
+                out = ""
+                n = length(s)
+                i = 1
+                while (i <= n) {
+                    c = substr(s, i, 1)
+                    if (c == "=" && i + 2 <= n) {
+                        h1 = substr(s, i + 1, 1)
+                        h2 = substr(s, i + 2, 1)
+                        if ((h1 in hex_map) && (h2 in hex_map)) {
+                            out = out sprintf("%c", hex_map[h1] * 16 + hex_map[h2])
+                            i += 3
+                            continue
+                        }
+                    }
+                    out = out c
+                    i++
+                }
+                return out
+            }
+            function decode_b64(s,    out, i, j, n, c, v, buf, bits, pwr, b1) {
+                gsub(/[^A-Za-z0-9+\/=]/, "", s)
+                out = ""; n = length(s); buf = 0; bits = 0
+                for (i = 1; i <= n; i++) {
+                    c = substr(s, i, 1)
+                    if (c == "=") break
+                    if (!(c in b64_map)) continue
+                    v = b64_map[c]
+                    buf = buf * 64 + v
+                    bits += 6
+                    if (bits >= 8) {
+                        bits -= 8
+                        pwr = 1
+                        for (j = 1; j <= bits; j++) pwr *= 2
+                        b1 = int(buf / pwr)
+                        buf = buf % pwr
+                        out = out sprintf("%c", b1)
+                    }
+                }
+                return out
+            }
+            function decode_rfc2047(line,    out, pre, tok, enc, payload) {
+                while (match(line, /\?=[ \t]+=\?/)) {
+                    line = substr(line, 1, RSTART + 1) substr(line, RSTART + RLENGTH - 2)
+                }
+                out = ""
+                while (match(line, /=\?[^?]+\?[BbQq]\?[^?]*\?=/)) {
+                    pre = substr(line, 1, RSTART - 1)
+                    tok = substr(line, RSTART, RLENGTH)
+                    line = substr(line, RSTART + RLENGTH)
+                    sub(/^=\?[^?]+\?/, "", tok)
+                    enc = tolower(substr(tok, 1, 1))
+                    payload = substr(tok, 3, length(tok) - 4)
+                    if (enc == "q") out = out pre decode_qp(payload, 1)
+                    else if (enc == "b") out = out pre decode_b64(payload)
+                    else out = out pre payload
+                }
+                return out line
+            }
+            function strip_tag_block(s, tag,    low, b_pos, e_pos, rest_low, pat_open, pat_close) {
+                pat_open = "<" tag "([ \t>]|$)"
+                pat_close = "</" tag "[ \t]*>"
+                while (1) {
+                    low = tolower(s)
+                    if (!match(low, pat_open)) break
+                    b_pos = RSTART
+                    rest_low = substr(low, b_pos)
+                    if (match(rest_low, pat_close)) {
+                        e_pos = b_pos + RSTART + RLENGTH - 1
+                        s = substr(s, 1, b_pos - 1) substr(s, e_pos)
+                    } else {
+                        break
+                    }
+                }
+                return s
+            }
+            function strip_html(s,    b_pos, e_pos) {
+                while ((b_pos = index(s, "<!--")) > 0) {
+                    e_pos = index(substr(s, b_pos + 4), "-->")
+                    if (e_pos > 0) s = substr(s, 1, b_pos - 1) substr(s, b_pos + 4 + e_pos + 2)
+                    else break
+                }
+                s = strip_tag_block(s, "head")
+                s = strip_tag_block(s, "style")
+                s = strip_tag_block(s, "script")
+                gsub(/<[Bb][Rr][ \t\/]*>/, "\n", s)
+                gsub(/<\/([Pp]|[Dd][Ii][Vv]|[Tt][Rr]|[Ll][Ii]|[Hh][1-6]|[Tt][Aa][Bb][Ll][Ee])>/, "\n", s)
+                gsub(/<[Ll][Ii][^>]*>/, "  * ", s)
+                gsub(/<[^>]+>/, "", s)
+                gsub(/&nbsp;|&#160;/, " ", s)
+                gsub(/&lt;|&#60;/, "<", s)
+                gsub(/&gt;|&#62;/, ">", s)
+                gsub(/&amp;|&#38;/, "\\&", s)
+                gsub(/&quot;|&#34;/, "\"", s)
+                gsub(/&#39;|&#039;|&apos;/, "\x27", s)
+                gsub(/[ \t]+\n/, "\n", s)
+                gsub(/\n[ \t]+\n/, "\n\n", s)
+                while (gsub(/\n\n\n+/, "\n\n", s)) {}
+                gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", s)
+                return s
+            }
+            function get_mime_type(ct_str,    t) {
+                t = tolower(ct_str)
+                sub(/^content-type:[ \t]*/, "", t)
+                sub(/;.*$/, "", t)
+                gsub(/^[ \t]+|[ \t]+$/, "", t)
+                return (t != "" ? t : "text/plain")
+            }
+            function get_disp_type(disp_str,    d) {
+                d = tolower(disp_str)
+                sub(/^content-disposition:[ \t]*/, "", d)
+                sub(/;.*$/, "", d)
+                gsub(/^[ \t]+|[ \t]+$/, "", d)
+                return d
+            }
+            function decode_raw_bytes(raw_body, cte,    res) {
+                cte = tolower(cte)
+                if (cte ~ /quoted-printable/) res = decode_qp(raw_body, 0)
+                else if (cte ~ /base64/) res = decode_b64(raw_body)
+                else res = raw_body
+                return res
+            }
+            function register_boundary(b,    i) {
+                gsub(/^[ \t"]+|[ \t"]+$/, "", b)
+                if (b == "") return
+                for (i = 1; i <= b_count; i++) {
+                    if (b_list[i] == b) return
+                }
+                b_list[++b_count] = b
+            }
+            function extract_boundaries(ct_str,    s, b) {
+                s = ct_str
+                while (match(s, /[Bb][Oo][Uu][Nn][Dd][Aa][Rr][Yy][ \t]*=[ \t]*"[^"]+"/)) {
+                    b = substr(s, RSTART, RLENGTH)
+                    s = substr(s, RSTART + RLENGTH)
+                    sub(/^[^"]*"/, "", b); sub(/"$/, "", b)
+                    register_boundary(b)
+                }
+                s = ct_str
+                while (match(s, /[Bb][Oo][Uu][Nn][Dd][Aa][Rr][Yy][ \t]*=[ \t]*[^"; \t]+/)) {
+                    b = substr(s, RSTART, RLENGTH)
+                    s = substr(s, RSTART + RLENGTH)
+                    sub(/^[Bb][Oo][Uu][Nn][Dd][Aa][Rr][Yy][ \t]*=[ \t]*/, "", b)
+                    register_boundary(b)
+                }
+            }
+            function check_boundary_line(line,    i, b, plen, rest) {
+                if (b_count == 0 || substr(line, 1, 2) != "--") return 0
+                for (i = 1; i <= b_count; i++) {
+                    b = "--" b_list[i]
+                    plen = length(b)
+                    if (substr(line, 1, plen) == b) {
+                        rest = substr(line, plen + 1)
+                        if (rest ~ /^[ \t]*$/) return 1
+                        if (rest ~ /^--[ \t]*$/) return 2
+                    }
+                }
+                return 0
+            }
+            function extract_filename(ct_str, disp_str,    combined, fn) {
+                combined = disp_str "; " ct_str
+                if (match(combined, /[Ff][Ii][Ll][Ee][Nn][Aa][Mm][Ee]\*?[ \t]*=[ \t]*"[^"]+"/)) {
+                    fn = substr(combined, RSTART, RLENGTH)
+                    sub(/^[^"]*"/, "", fn); sub(/"$/, "", fn)
+                    sub(/^[Uu][Tt][Ff]-8\x27\x27/, "", fn)
+                    return decode_rfc2047(fn)
+                }
+                if (match(combined, /[Ff][Ii][Ll][Ee][Nn][Aa][Mm][Ee]\*?[ \t]*=[ \t]*[^; \t]+/)) {
+                    fn = substr(combined, RSTART, RLENGTH)
+                    sub(/^[Ff][Ii][Ll][Ee][Nn][Aa][Mm][Ee]\*?[ \t]*=[ \t]*/, "", fn)
+                    sub(/^[Uu][Tt][Ff]-8\x27\x27/, "", fn)
+                    return decode_rfc2047(fn)
+                }
+                if (match(combined, /[Nn][Aa][Mm][Ee][ \t]*=[ \t]*"[^"]+"/)) {
+                    fn = substr(combined, RSTART, RLENGTH)
+                    sub(/^[^"]*"/, "", fn); sub(/"$/, "", fn)
+                    return decode_rfc2047(fn)
+                }
+                if (match(combined, /[Nn][Aa][Mm][Ee][ \t]*=[ \t]*[^; \t]+/)) {
+                    fn = substr(combined, RSTART, RLENGTH)
+                    sub(/^[Nn][Aa][Mm][Ee][ \t]*=[ \t]*/, "", fn)
+                    return decode_rfc2047(fn)
+                }
+                return ""
+            }
+            function flush_part(    decoded, stripped, fn, mtype, dtype, raw_bytes) {
+                if (part_buf == "" || in_preamble) {
+                    part_buf = ""; return
+                }
+                mtype = get_mime_type(part_ct)
+                dtype = get_disp_type(part_disp)
+                if (mtype ~ /^multipart\//) {
+                    part_buf = ""; return
+                }
+                fn = extract_filename(part_ct, part_disp)
+
+                if (dtype == "attachment" || (mtype !~ /^text\/(plain|html)/ && mtype != "")) {
+                    if (fn == "") fn = "attachment_" (++att_count)
+                    else att_count++
+                    raw_bytes = length(part_buf)
+                    att_name[att_count] = fn
+                    att_ct[att_count] = mtype
+                    att_cte[att_count] = (part_cte != "" ? part_cte : "7bit")
+                    att_size[att_count] = raw_bytes
+                    if (mode == "extract_att" && att_count == target_idx) {
+                        decoded = decode_raw_bytes(part_buf, part_cte)
+                        printf "%s", decoded > out_file
+                        close(out_file)
+                    }
+                    part_buf = ""
+                    return
+                }
+                if (mode ~ /^render/) {
+                    decoded = decode_raw_bytes(part_buf, part_cte)
+                    if (mtype == "text/html") {
+                        raw_html_body = (raw_html_body == "" ? decoded : raw_html_body "\n" decoded)
+                        stripped = strip_html(decoded)
+                        if (stripped != "") {
+                            html_body = (html_body == "" ? stripped : html_body "\n\n" stripped)
+                        }
+                    } else {
+                        gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", decoded)
+                        if (decoded != "") {
+                            plain_body = (plain_body == "" ? decoded : plain_body "\n\n" decoded)
+                        }
+                    }
+                }
+                part_buf = ""
+            }
+            in_main_hdr {
+                if ($0 == "") {
+                    extract_boundaries(main_ct)
+                    in_main_hdr = 0
+                    part_ct = main_ct; part_cte = main_cte; part_disp = main_disp
+                    if (b_count > 0) in_preamble = 1
+                    next
+                }
+                if ($0 ~ /^[ \t]+/) {
+                    s = $0; sub(/^[ \t]+/, " ", s)
+                    if (cur_hdr == "ct") main_ct = main_ct s
+                    else if (cur_hdr == "cte") main_cte = main_cte s
+                    else if (cur_hdr == "disp") main_disp = main_disp s
+                    else if (cur_hdr != "") hdr_val[cur_hdr] = hdr_val[cur_hdr] s
+                    next
+                }
+                low = tolower($0)
+                if (low ~ /^(from|to|cc|date|subject):/) {
+                    cur_hdr = substr(low, 1, index(low, ":") - 1)
+                    hdr_val[cur_hdr] = $0
+                    next
+                }
+                if (low ~ /^content-type:/) {
+                    cur_hdr = "ct"; main_ct = $0; next
+                }
+                if (low ~ /^content-transfer-encoding:/) {
+                    cur_hdr = "cte"; main_cte = low
+                    sub(/^content-transfer-encoding:[ \t]*/, "", main_cte); next
+                }
+                if (low ~ /^content-disposition:/) {
+                    cur_hdr = "disp"; main_disp = $0; next
+                }
+                cur_hdr = ""
+                next
+            }
+            {
+                b_type = check_boundary_line($0)
+                if (b_type > 0) {
+                    flush_part()
+                    in_preamble = 0
+                    if (b_type == 1) {
+                        in_part_hdr = 1
+                        part_ct = "text/plain"; part_cte = ""; part_disp = ""; cur_p_hdr = ""
+                    } else {
+                        in_part_hdr = 0
+                        in_preamble = 1
+                    }
+                    next
+                }
+            }
+            in_part_hdr {
+                if ($0 == "") {
+                    extract_boundaries(part_ct)
+                    in_part_hdr = 0
+                    if (get_mime_type(part_ct) ~ /^multipart\//) in_preamble = 1
+                    next
+                }
+                if ($0 ~ /^[ \t]+/) {
+                    s = $0; sub(/^[ \t]+/, " ", s)
+                    if (cur_p_hdr == "ct") part_ct = part_ct s
+                    else if (cur_p_hdr == "cte") part_cte = part_cte s
+                    else if (cur_p_hdr == "disp") part_disp = part_disp s
+                    next
+                }
+                low = tolower($0)
+                if (low ~ /^content-type:/) {
+                    cur_p_hdr = "ct"; part_ct = $0; next
+                }
+                if (low ~ /^content-transfer-encoding:/) {
+                    cur_p_hdr = "cte"; part_cte = low
+                    sub(/^content-transfer-encoding:[ \t]*/, "", part_cte); next
+                }
+                if (low ~ /^content-disposition:/) {
+                    cur_p_hdr = "disp"; part_disp = $0; next
+                }
+                cur_p_hdr = ""
+                next
+            }
+            {
+                if (!in_preamble) {
+                    part_buf = part_buf $0 "\n"
+                }
+            }
+            END {
+                flush_part()
+                if (mode == "list_att") {
+                    for (i = 1; i <= att_count; i++) {
+                        printf "%d\t%s\t%s\t%s\t%d\n", i, att_name[i], att_ct[i], att_cte[i], att_size[i]
+                    }
+                    exit (att_count == 0 ? 1 : 0)
+                }
+                if (mode == "extract_att") {
+                    exit 0
+                }
+                split("from,to,cc,date,subject", keys, ",")
+                if (mode == "render_html") {
+                    print "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>"
+                    print "<table border=\"0\" cellpadding=\"0\" cellspacing=\"0\" width=\"100%\">"
+                    for (i = 1; i <= 5; i++) {
+                        k = keys[i]
+                        if (k in hdr_val) {
+                            line_dec = decode_rfc2047(hdr_val[k])
+                            h_name = substr(line_dec, 1, index(line_dec, ":"))
+                            h_rest = substr(line_dec, index(line_dec, ":") + 1)
+                            gsub(/^[ \t]+/, "", h_rest)
+                            printf "<tr><td width=\"10\"><b>%s</b></td><td>%s</td></tr>\n", html_esc(h_name), html_esc(h_rest)
+                        }
+                    }
+                    if (att_count > 0) {
+                        printf "<tr><td width=\"10\"><b>Attach:</b></td><td>"
+                        for (i = 1; i <= att_count; i++) {
+                            printf "<u>[%d] %s</u> (%s) &nbsp; ", i, html_esc(att_name[i]), html_esc(att_ct[i])
+                        }
+                        print "</td></tr>"
+                    }
+                    print "</table><hr>"
+                    if (raw_html_body != "") {
+                        printf "%s\n", raw_html_body
+                    } else if (plain_body != "") {
+                        # Escape HTML and auto-link http(s):// URLs for w3m
+                        p_esc = html_esc(plain_body)
+                        out_p = ""
+                        while (match(p_esc, /https?:\/\/[^ \t\r\n"<>]+/)) {
+                            u = substr(p_esc, RSTART, RLENGTH)
+                            sub(/[.,;:!?)}\]]+$/, "", u)
+                            ulen = length(u)
+                            out_p = out_p substr(p_esc, 1, RSTART - 1) "<a href=\"" u "\">" u "</a>"
+                            p_esc = substr(p_esc, RSTART + ulen)
+                        }
+                        printf "<pre>%s</pre>\n", out_p p_esc
+                    } else {
+                        print "<p><i>(Empty message body)</i></p>"
+                    }
+                    print "</body></html>"
+                    exit 0
+                }
+
+                # render_text fallback
+                for (i = 1; i <= 5; i++) {
+                    k = keys[i]
+                    if (k in hdr_val) {
+                        printf "\033[1;36m%s\033[0m\n", decode_rfc2047(hdr_val[k])
+                    }
+                }
+                if (att_count > 0) {
+                    printf "\033[1;33mAttachments (%d):\033[0m\n", att_count
+                    for (i = 1; i <= att_count; i++) {
+                        printf "  [%d] %s (%s, ~%d bytes)\n", i, att_name[i], att_ct[i], att_size[i]
+                    }
+                }
+                print "------------------------------------------------------------------------"
+                if (plain_body != "") {
+                    printf "%s\n", plain_body
+                } else if (html_body != "") {
+                    printf "%s\n", html_body
+                } else if (raw_html_body != "") {
+                    printf "%s\n", strip_html(raw_html_body)
+                }
+            }
+        ' "$eml_file"
+    }
+
+    __mail_imap_get() {
+        local acc="$1" folder="$2" msg_id="$3"
+        local hcache tcache cfile rcache
+        hcache="$(__mail_body_cache_file "$acc" "$folder" "$msg_id" "html")"
+        tcache="$(__mail_body_cache_file "$acc" "$folder" "$msg_id" "txt")"
+        cfile="$(__mail_cache_file "$acc" "$folder")"
+        rcache="$(__mail_raw_cache_file "$acc" "$folder" "$msg_id")"
+
+        if [[ -f "$cfile" ]]; then
+            LC_ALL=C awk -F'\t' -v OFS='\t' -v id="$msg_id" '$1 == id { $3 = "R" } { print }' "$cfile" > "${cfile}.tmp" && mv "${cfile}.tmp" "$cfile"
+        fi
+
+        __mail_fetch_raw_eml "$acc" "$folder" "$msg_id" || return 1
+
+        # Interactive terminal: render to cached HTML and open in interactive w3m
+        if [[ -t 0 && -t 1 ]] && command -v w3m >/dev/null 2>&1; then
+            if [[ ! -f "$hcache" || ! -s "$hcache" ]]; then
+                __mail_parse_mime_eml "$rcache" "render_html" > "${hcache}.tmp" && mv "${hcache}.tmp" "$hcache"
+            fi
+            __mail_open_by_mimetype "$hcache" "text/html"
+            return $?
+        fi
+
+        # Non-w3m or piped output: render to cached plain text and pipe to $PAGER / stdout
+        if [[ ! -f "$tcache" || ! -s "$tcache" ]]; then
+            __mail_parse_mime_eml "$rcache" "render_text" > "${tcache}.tmp" && mv "${tcache}.tmp" "$tcache"
+        fi
+        __mail_display_stream < "$tcache"
+    }
+
+    __mail_email_get() {
+        local msg_id="" acc="" folder="" download_att=0 out_dir="."
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -a|--account)  acc="$2"; shift 2 ;;
+                --account=*)   acc="${1#*=}"; shift ;;
+                -F|--folder)   folder="$2"; shift 2 ;;
+                --folder=*)    folder="${1#*=}"; shift ;;
+                -D|--download) download_att=1; shift ;;
+                -o|--output)   out_dir="$2"; shift 2 ;;
+                --output=*)    out_dir="${1#*=}"; shift ;;
+                -*) shift ;;
+                *) [[ -z "$msg_id" ]] && msg_id="$1"; shift ;;
+            esac
+        done
+
+        acc="$(__mail_resolve_account "$acc")" || return 1
+        [[ -z "$folder" ]] && folder="$(__mail_get_conf "$acc" folder)"
+        [[ -z "$folder" ]] && folder="INBOX"
+
+        if [[ -z "$msg_id" ]]; then
+            if command -v fzf >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
+                __mail_email_ls -a "$acc" -F "$folder"
+                return $?
+            fi
+            __log "Usage: mail email get <id> [-a <account>] [-F <folder>] [-D/--download] [-o <dir>]" -t error -l mail
+            return 1
+        fi
+
+        local prov="$(__mail_get_conf "$acc" provider)"
+        __mail_call_provider "$prov" get "$acc" "$folder" "$msg_id" || return 1
+
+        if (( download_att == 1 )); then
+            __mail_email_attach "$msg_id" -a "$acc" -F "$folder" -D -o "$out_dir"
+        fi
+    }
+
+    __mail_email_attach() {
+        local msg_id="" acc="" folder="" download_only=0 out_dir="."
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -a|--account)  acc="$2"; shift 2 ;;
+                --account=*)   acc="${1#*=}"; shift ;;
+                -F|--folder)   folder="$2"; shift 2 ;;
+                --folder=*)    folder="${1#*=}"; shift ;;
+                -D|--download) download_only=1; shift ;;
+                -o|--output)   out_dir="$2"; shift 2 ;;
+                --output=*)    out_dir="${1#*=}"; shift ;;
+                -*) shift ;;
+                *) [[ -z "$msg_id" ]] && msg_id="$1"; shift ;;
+            esac
+        done
+
+        acc="$(__mail_resolve_account "$acc")" || return 1
+        [[ -z "$folder" ]] && folder="$(__mail_get_conf "$acc" folder)"
+        [[ -z "$folder" ]] && folder="INBOX"
+
+        if [[ -z "$msg_id" ]]; then
+            if command -v fzf >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
+                local list_out sel
+                list_out="$(__mail_email_ls -a "$acc" -F "$folder" --no-fzf)" || return 1
+                [[ -z "$list_out" || "$list_out" == "No "* ]] && return 0
+                sel=$(printf '%s\n' "$list_out" | fzf --header="Select email to inspect/download attachments" --prompt="Email > " --height=50% --layout=reverse --border)
+                [[ -z "$sel" ]] && return 0
+                [[ "$sel" =~ ^\[([0-9]+)\] ]] && msg_id="${BASH_REMATCH[1]}"
+            else
+                __log "Usage: mail email attach <id> [-a <account>] [-F <folder>] [-D] [-o <dir>]" -t error -l mail
+                return 1
+            fi
+        fi
+
+        __mail_fetch_raw_eml "$acc" "$folder" "$msg_id" || return 1
+        local rcache="$(__mail_raw_cache_file "$acc" "$folder" "$msg_id")"
+
+        local att_tsv
+        if ! att_tsv="$(__mail_parse_mime_eml "$rcache" "list_att")"; then
+            __log "No attachments found in email [$msg_id]." -t info -l mail
+            return 0
+        fi
+
+        mkdir -p "$out_dir"
+
+        local -a target_lines=()
+        local key=""
+        if command -v fzf >/dev/null 2>&1 && [[ -t 0 && -t 1 ]] && (( download_only == 0 )); then
+            local formatted fzf_out sel
+            formatted=$(LC_ALL=C awk -F'\t' '{ printf "[%s] %-36s (%s, ~%s bytes)\n", $1, $2, $3, $5 }' <<< "$att_tsv")
+            fzf_out=$(printf '%s\n' "$formatted" | fzf -m --expect=ctrl-d \
+                --header="Enter: open by MIME type / w3m / \$PAGER  |  Ctrl-D: download to '$out_dir'  |  Tab: multi-select" \
+                --prompt="Attachments [$msg_id] > " --height=45% --layout=reverse --border)
+            [[ -z "$fzf_out" ]] && return 0
+            key="${fzf_out%%$'\n'*}"
+            sel="${fzf_out#*$'\n'}"
+            [[ "$key" == "$fzf_out" ]] && { key=""; sel="$fzf_out"; }
+            [[ "$key" == "ctrl-d" ]] && download_only=1
+
+            local line
+            while IFS= read -r line; do
+                if [[ "$line" =~ ^\[([0-9]+)\] ]]; then
+                    local idx="${BASH_REMATCH[1]}"
+                    local row
+                    row=$(LC_ALL=C awk -F'\t' -v i="$idx" '$1 == i { print $0 }' <<< "$att_tsv")
+                    [[ -n "$row" ]] && target_lines+=("$row")
+                fi
+            done <<< "$sel"
+        else
+            local line
+            while IFS= read -r line; do
+                [[ -n "$line" ]] && target_lines+=("$line")
+            done <<< "$att_tsv"
+        fi
+
+        local row idx fname ctype enc sz dest
+        for row in "${target_lines[@]}"; do
+            IFS=$'\t' read -r idx fname ctype enc sz <<< "$row"
+            fname="${fname//\//_}"
+            dest="${out_dir%/}/${fname}"
+            __mail_parse_mime_eml "$rcache" "extract_att" "$idx" "$dest"
+            if [[ -f "$dest" ]]; then
+                __log "Saved attachment [$idx] ($ctype) -> '$dest'." -t success -l mail
+                if (( download_only == 0 )) && [[ -t 0 && -t 1 ]]; then
+                    __mail_open_by_mimetype "$dest" "$ctype"
+                fi
+            else
+                __log "Failed to extract attachment [$idx] '$fname'." -t error -l mail
+            fi
+        done
+    }
+
+    __mail_imap_send() {
+        local acc="$1" payload_file="$2"; shift 2
+        local -a rcpts=("$@")
+        local smtp email
+        smtp="$(__mail_norm_url smtp "$(__mail_get_conf "$acc" smtp)")"
+        email="$(__mail_get_conf "$acc" email)"
+        __mail_curl_auth_args "$acc" || return 1
+
+        local -a rcpt_flags=()
+        local r item clean_email
+        for r in "${rcpts[@]}"; do
+            local IFS=','
+            for item in $r; do
+                item="${item#"${item%%[![:space:]]*}"}"
+                item="${item%"${item##*[![:space:]]}"}"
+                [[ -z "$item" ]] && continue
+                clean_email="$item"
+                if [[ "$item" =~ \<([^>]+)\> ]]; then
+                    clean_email="${BASH_REMATCH[1]}"
+                fi
+                rcpt_flags+=(--mail-rcpt "$clean_email")
+            done
+        done
+
+        curl -fsSL --ssl-reqd "${MAIL_CURL_AUTH[@]}" \
+            --url "$smtp" \
+            --mail-from "$email" \
+            "${rcpt_flags[@]}" \
+            --upload-file "$payload_file"
+    }
+
+    __mail_email_send() {
+        local acc="" to="" cc="" bcc="" title="" subject="" body="" body_file="" auto_yes=0 save_as_draft=0
+        local -a attaches=()
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -a|--account) acc="$2"; shift 2 ;;
+                --account=*)  acc="${1#*=}"; shift ;;
+                -T|--to)      to="${to:+$to, }$2"; shift 2 ;;
+                --to=*)       to="${to:+$to, }${1#*=}"; shift ;;
+                -c|--cc)      cc="${cc:+$cc, }$2"; shift 2 ;;
+                --cc=*)       cc="${cc:+$cc, }${1#*=}"; shift ;;
+                -B|--bcc)     bcc="${bcc:+$bcc, }$2"; shift 2 ;;
+                --bcc=*)      bcc="${bcc:+$bcc, }${1#*=}"; shift ;;
+                -t|--title)   title="$2"; shift 2 ;;
+                --title=*)    title="${1#*=}"; shift ;;
+                -s|--subject) subject="$2"; shift 2 ;;
+                --subject=*)  subject="${1#*=}"; shift ;;
+                -b|--body)    body="$2"; shift 2 ;;
+                --body=*)     body="${1#*=}"; shift ;;
+                -A|--attach)  attaches+=("$2"); shift 2 ;;
+                --attach=*)   attaches+=("${1#*=}"); shift ;;
+                -d|--draft)   save_as_draft=1; shift ;;
+                -y|--yes)     auto_yes=1; shift ;;
+                -*)           __log "Unknown option '$1' for 'mail email send'." -t error -l mail; return 1 ;;
+                *)            [[ -z "$body_file" ]] && body_file="$1"; shift ;;
+            esac
+        done
+
+        acc="$(__mail_resolve_account "$acc")" || return 1
+
+        if [[ -z "$to" && -t 0 && -t 1 ]]; then
+            to="$(__mail_read_recipient_interactive "To (email or contact ID, press Tab to complete): ")"
+            echo ""
+        fi
+
+        local final_subj="${subject:-$title}"
+        if [[ -n "$title" && -n "$subject" && "$title" != "$subject" ]]; then
+            final_subj="${title}: ${subject}"
+        fi
+        if [[ -z "$final_subj" && -t 0 && -t 1 ]]; then
+            read -r -e -p "Subject / Title: " final_subj </dev/tty
+        fi
+        [[ -z "$final_subj" ]] && final_subj="(No Subject)"
+
+        local OIFS="$IFS"; IFS=', '; local att_init_str="${attaches[*]}"; IFS="$OIFS"
+
+        if [[ -z "$body" ]]; then
+            if [[ -n "$body_file" && -f "$body_file" ]]; then
+                body="$(<"$body_file")"
+            elif [[ ! -t 0 ]]; then
+                body="$(cat)"
+            elif [[ -t 0 && -t 1 ]]; then
+                local tmp_edit="$(mktemp "${TMPDIR:-/tmp}/omni_mail_compose_XXXXXX.eml")"
+                local store="$(__mail_contact_store_file)"
+                {
+                    printf "To: %s\n" "$to"
+                    printf "Cc: %s\n" "$cc"
+                    printf "Bcc: %s\n" "$bcc"
+                    printf "Subject: %s\n" "$final_subj"
+                    printf "Attach: %s\n" "$att_init_str"
+                    echo ""
+                    echo ""
+                    echo "# --- Omni Mail Compose ---"
+                    echo "# Edit headers above (To, Cc, Bcc, Subject, Attach: comma-separated file paths)."
+                    echo "# Lines starting with '#' are stripped automatically."
+                    if [[ -f "$store" && -s "$store" ]]; then
+                        echo "# Registered Contacts (you can use contact ID or email in To/Cc/Bcc):"
+                        LC_ALL=C awk -F'\t' 'NF >= 3 { printf "#   %-14s -> \"%s\" <%s>\n", $1, $2, $3 }' "$store"
+                    fi
+                } > "$tmp_edit"
+
+                "${EDITOR:-vim}" "$tmp_edit" </dev/tty >/dev/tty
+
+                local ed_to="" ed_cc="" ed_bcc="" ed_subj="" ed_att="" body_out_tmp
+                body_out_tmp="$(mktemp "${TMPDIR:-/tmp}/omni_mail_body_parsed_XXXXXX.txt")"
+                IFS=$'\x1f' read -r ed_to ed_cc ed_bcc ed_subj ed_att < <(LC_ALL=C awk -v bfile="$body_out_tmp" '
+                    BEGIN { in_h = 1 }
+                    /^#/ { next }
+                    in_h && /^[ \t]*$/ { in_h = 0; next }
+                    in_h {
+                        low = tolower($0)
+                        val = $0; sub(/^[^:]+:[ \t]*/, "", val)
+                        if (low ~ /^to:/) to = val
+                        else if (low ~ /^cc:/) cc = val
+                        else if (low ~ /^bcc:/) bcc = val
+                        else if (low ~ /^subject:/) subj = val
+                        else if (low ~ /^attach:/) att = (att == "" ? val : att ", " val)
+                        next
+                    }
+                    { print $0 > bfile }
+                    END {
+                        close(bfile)
+                        printf "%s\x1f%s\x1f%s\x1f%s\x1f%s", to, cc, bcc, subj, att
+                    }
+                ' "$tmp_edit")
+                body="$(<"$body_out_tmp")"
+                rm -f "$tmp_edit" "$body_out_tmp"
+
+                to="$ed_to"; cc="$ed_cc"; bcc="$ed_bcc"
+                [[ -n "$ed_subj" ]] && final_subj="$ed_subj"
+                attaches=()
+                if [[ -n "$ed_att" ]]; then
+                    local IFS=',' aitem
+                    for aitem in $ed_att; do
+                        aitem="${aitem#"${aitem%%[![:space:]]*}"}"
+                        aitem="${aitem%"${aitem##*[![:space:]]}"}"
+                        aitem="${aitem/#\~/$HOME}"
+                        [[ -n "$aitem" ]] && attaches+=("$aitem")
+                    done
+                fi
+            fi
+        fi
+
+        local resolved_to="$(__mail_resolve_recipient "$to")"
+        local resolved_cc="$(__mail_resolve_recipient "$cc")"
+        local resolved_bcc="$(__mail_resolve_recipient "$bcc")"
+
+        local af
+        for af in "${attaches[@]}"; do
+            if [[ ! -f "$af" ]]; then
+                __log "Attachment file not found: '$af'" -t error -l mail
+                return 1
+            fi
+        done
+
+        local OIFS="$IFS"; IFS=', '; local att_csv="${attaches[*]}"; IFS="$OIFS"
+
+        if (( save_as_draft == 1 )); then
+            __mail_drafts_save_entry "" "$acc" "$resolved_to" "$resolved_cc" "$resolved_bcc" "$final_subj" "$att_csv" "$body"
+            return 0
+        fi
+
+        [[ -z "$resolved_to" ]] && { __log "Recipient (-T/--to) is required." -t error -l mail; return 1; }
+
+        local sender_name sender_email
+        sender_name="$(__mail_get_conf "$acc" name)"
+        sender_email="$(__mail_get_conf "$acc" email)"
+
+        echo "========================================================================"
+        echo "                   EMAIL TRANSMISSION CONFIRMATION"
+        echo "========================================================================"
+        printf "  %-12s %s (\"%s\" <%s>)\n" "Account:" "$acc" "$sender_name" "$sender_email"
+        printf "  %-12s %s\n" "To:" "$resolved_to"
+        [[ -n "$resolved_cc" ]]  && printf "  %-12s %s\n" "Cc:" "$resolved_cc"
+        [[ -n "$resolved_bcc" ]] && printf "  %-12s %s\n" "Bcc:" "$resolved_bcc"
+        printf "  %-12s %s\n" "Subject:" "$final_subj"
+        if (( ${#attaches[@]} > 0 )); then
+            printf "  %-12s %s\n" "Attachments:" "$att_csv"
+        fi
+        echo "------------------------------------------------------------------------"
+        printf "%s\n" "${body:0:400}" | sed 's/^/  /'
+        echo "========================================================================"
+
+        if (( auto_yes == 0 )) && [[ -t 0 && -t 1 ]]; then
+            local ans=""
+            read -r -e -p "Action: [y]es send, [d]raft save locally, [n]o cancel? [y/d/N] " ans </dev/tty
+            case "$ans" in
+                [Yy]*) ;;
+                [Dd]*)
+                    __mail_drafts_save_entry "" "$acc" "$resolved_to" "$resolved_cc" "$resolved_bcc" "$final_subj" "$att_csv" "$body"
+                    return 0
+                    ;;
+                *)
+                    __log "Email cancelled." -t info -l mail
+                    return 0
+                    ;;
+            esac
+        fi
+
+        local rfc_msg="$(mktemp "${TMPDIR:-/tmp}/omni_mail_rfc_XXXXXX.eml")"
+        local date_rfc
+        date_rfc="$(LC_ALL=C date -R)"
+
+        if (( ${#attaches[@]} > 0 )); then
+            local boundary="omni_boundary_$(date +%s)_$$"
+            {
+                printf "From: \"%s\" <%s>\r\n" "$sender_name" "$sender_email"
+                printf "To: %s\r\n" "$resolved_to"
+                [[ -n "$resolved_cc" ]] && printf "Cc: %s\r\n" "$resolved_cc"
+                printf "Subject: %s\r\n" "$final_subj"
+                printf "Date: %s\r\n" "$date_rfc"
+                printf "MIME-Version: 1.0\r\n"
+                printf "Content-Type: multipart/mixed; boundary=\"%s\"\r\n\r\n" "$boundary"
+                printf -- "--%s\r\n" "$boundary"
+                printf "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+                printf "%s\r\n\r\n" "$body"
+                local att_path fname
+                for att_path in "${attaches[@]}"; do
+                    fname="$(basename "$att_path")"
+                    printf -- "--%s\r\n" "$boundary"
+                    printf "Content-Type: application/octet-stream; name=\"%s\"\r\n" "$fname"
+                    printf "Content-Disposition: attachment; filename=\"%s\"\r\n" "$fname"
+                    printf "Content-Transfer-Encoding: base64\r\n\r\n"
+                    base64 "$att_path"
+                    printf "\r\n"
+                done
+                printf -- "--%s--\r\n" "$boundary"
+            } > "$rfc_msg"
+        else
+            {
+                printf "From: \"%s\" <%s>\r\n" "$sender_name" "$sender_email"
+                printf "To: %s\r\n" "$resolved_to"
+                [[ -n "$resolved_cc" ]] && printf "Cc: %s\r\n" "$resolved_cc"
+                printf "Subject: %s\r\n" "$final_subj"
+                printf "Date: %s\r\n" "$date_rfc"
+                printf "MIME-Version: 1.0\r\n"
+                printf "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+                printf "%s\r\n" "$body"
+            } > "$rfc_msg"
+        fi
+
+        local -a all_rcpts=("$resolved_to")
+        [[ -n "$resolved_cc" ]]  && all_rcpts+=("$resolved_cc")
+        [[ -n "$resolved_bcc" ]] && all_rcpts+=("$resolved_bcc")
+
+        local prov="$(__mail_get_conf "$acc" provider)"
+        if __mail_call_provider "$prov" send "$acc" "$rfc_msg" "${all_rcpts[@]}"; then
+            rm -f "$rfc_msg"
+            __log "Email sent to $resolved_to via '$acc'." -t success -l mail
+        else
+            rm -f "$rfc_msg"
+            __log "Failed to send email via '$acc'. Saving to local drafts..." -t error -l mail
+            __mail_drafts_save_entry "" "$acc" "$resolved_to" "$resolved_cc" "$resolved_bcc" "$final_subj" "$att_csv" "$body"
+            return 1
+        fi
+    }
+
+    __mail_imap_transfer() {
+        local mode="$1" acc="$2" src_folder="$3" dst_folder="$4"; shift 4
+        local -a ids=("$@")
+        local imap enc_src
+        imap="$(__mail_norm_url imap "$(__mail_get_conf "$acc" imap)")"
+        enc_src="$(__mail_urlencode_folder "$src_folder")"
+        __mail_curl_auth_args "$acc" || return 1
+
+        local OIFS="$IFS"; IFS=','; local id_set="${ids[*]}"; IFS="$OIFS"
+        curl -fsSL --ssl-reqd "${MAIL_CURL_AUTH[@]}" --url "${imap}/${enc_src}" \
+            -X "COPY ${id_set} \"${dst_folder}\"" >/dev/null 2>&1 || return 1
+
+        if [[ "$mode" == "mv" ]]; then
+            curl -fsSL --ssl-reqd "${MAIL_CURL_AUTH[@]}" --url "${imap}/${enc_src}" \
+                -X "STORE ${id_set} +Flags (\\Deleted)" >/dev/null 2>&1 || return 1
+            curl -fsSL --ssl-reqd "${MAIL_CURL_AUTH[@]}" --url "${imap}/${enc_src}" \
+                -X "EXPUNGE" >/dev/null 2>&1 || return 1
+            __mail_cache_remove_ids "$acc" "$src_folder" "${ids[@]}"
+        fi
+
+        rm -f "$(__mail_cache_file "$acc" "$dst_folder")" 2>/dev/null
+    }
+
+    __mail_email_transfer() {
+        local mode="$1"; shift
+        local acc="" src_folder="" dst_folder=""
+        local -a ids=()
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -a|--account)        acc="$2"; shift 2 ;;
+                --account=*)         acc="${1#*=}"; shift ;;
+                -F|--folder)         src_folder="$2"; shift 2 ;;
+                --folder=*)          src_folder="${1#*=}"; shift ;;
+                -t|--to|-d|--dest)   dst_folder="$2"; shift 2 ;;
+                --to=*|--dest=*)     dst_folder="${1#*=}"; shift ;;
+                -*) shift ;;
+                *) ids+=("$1"); shift ;;
+            esac
+        done
+
+        acc="$(__mail_resolve_account "$acc")" || return 1
+        [[ -z "$src_folder" ]] && src_folder="$(__mail_get_conf "$acc" folder)"
+        [[ -z "$src_folder" ]] && src_folder="INBOX"
+
+        if (( ${#ids[@]} == 0 )); then
+            if command -v fzf >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
+                local list_out selected line
+                list_out="$(__mail_email_ls -a "$acc" -F "$src_folder" --no-fzf)" || return 1
+                [[ -z "$list_out" || "$list_out" == "No "* ]] && return 0
+                selected=$(printf '%s\n' "$list_out" | fzf -m --header="Select email(s) to ${mode^^} (Tab to mark multiple)" --prompt="${mode^^} from $src_folder > " --height=50% --layout=reverse --border)
+                [[ -z "$selected" ]] && return 0
+                while IFS= read -r line; do
+                    [[ "$line" =~ ^\[([0-9]+)\] ]] && ids+=("${BASH_REMATCH[1]}")
+                done <<< "$selected"
+            else
+                __log "Usage: mail email $mode <id>... -t <target_folder> [-a <account>] [-F <source_folder>]" -t error -l mail
+                return 1
+            fi
+        fi
+
+        (( ${#ids[@]} == 0 )) && return 0
+
+        if [[ -z "$dst_folder" ]]; then
+            dst_folder="$(__mail_select_folder_interactive "$acc" "Target Folder (${mode^^}) > ")" || return 0
+        fi
+        [[ -z "$dst_folder" ]] && { __log "Target folder (-t <folder>) required." -t error -l mail; return 1; }
+
+        if __mail_imap_transfer "$mode" "$acc" "$src_folder" "$dst_folder" "${ids[@]}"; then
+            if [[ "$mode" == "mv" ]]; then
+                __log "Moved email(s) [${ids[*]}] from '$src_folder' -> '$dst_folder' on '$acc'." -t success -l mail
+            else
+                __log "Copied email(s) [${ids[*]}] from '$src_folder' -> '$dst_folder' on '$acc'." -t success -l mail
+            fi
+        else
+            __log "Failed to $mode email(s) [${ids[*]}] to '$dst_folder'." -t error -l mail
+            return 1
+        fi
+    }
+
+    __mail_email_mv() { __mail_email_transfer "mv" "$@"; }
+    __mail_email_cp() { __mail_email_transfer "cp" "$@"; }
+
+    __mail_imap_rm() {
+        local acc="$1" folder="$2"; shift 2
+        local -a ids=("$@")
+        local imap enc_folder
+        imap="$(__mail_norm_url imap "$(__mail_get_conf "$acc" imap)")"
+        enc_folder="$(__mail_urlencode_folder "$folder")"
+        __mail_curl_auth_args "$acc" || return 1
+
+        local OIFS="$IFS"; IFS=','; local id_set="${ids[*]}"; IFS="$OIFS"
+        curl -fsSL --ssl-reqd "${MAIL_CURL_AUTH[@]}" --url "${imap}/${enc_folder}" \
+            -X "STORE ${id_set} +Flags (\\Deleted)" >/dev/null 2>&1 || return 1
+        curl -fsSL --ssl-reqd "${MAIL_CURL_AUTH[@]}" --url "${imap}/${enc_folder}" \
+            -X "EXPUNGE" >/dev/null 2>&1 || return 1
+
+        __mail_cache_remove_ids "$acc" "$folder" "${ids[@]}"
+    }
+
+    __mail_email_rm() {
+        local acc="" folder="" auto_yes=0
+        local -a ids=()
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -a|--account) acc="$2"; shift 2 ;;
+                --account=*)  acc="${1#*=}"; shift ;;
+                -F|--folder)  folder="$2"; shift 2 ;;
+                --folder=*)   folder="${1#*=}"; shift ;;
+                -y|--yes)     auto_yes=1; shift ;;
+                -*) shift ;;
+                *) ids+=("$1"); shift ;;
+            esac
+        done
+
+        acc="$(__mail_resolve_account "$acc")" || return 1
+        [[ -z "$folder" ]] && folder="$(__mail_get_conf "$acc" folder)"
+        [[ -z "$folder" ]] && folder="INBOX"
+
+        if (( ${#ids[@]} == 0 )); then
+            if command -v fzf >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
+                local list_out selected line
+                list_out="$(__mail_email_ls -a "$acc" -F "$folder" --no-fzf)" || return 1
+                [[ -z "$list_out" || "$list_out" == "No "* ]] && return 0
+                selected=$(printf '%s\n' "$list_out" | fzf -m --header="Select email(s) to DELETE (Tab to select multiple)" --prompt="Delete from $acc ($folder) > " --height=50% --layout=reverse --border)
+                [[ -z "$selected" ]] && return 0
+                while IFS= read -r line; do
+                    [[ "$line" =~ ^\[([0-9]+)\] ]] && ids+=("${BASH_REMATCH[1]}")
+                done <<< "$selected"
+            else
+                __log "Usage: mail email rm <id>... [-a <account>] [-F <folder>]" -t error -l mail
+                return 1
+            fi
+        fi
+
+        (( ${#ids[@]} == 0 )) && return 0
+
+        local cfile="$(__mail_cache_file "$acc" "$folder")"
+        if (( auto_yes == 0 )) && [[ -t 0 && -t 1 ]]; then
+            echo "========================================================================"
+            echo "                     EMAIL DELETION CONFIRMATION"
+            echo "========================================================================"
+            printf "  Account: %s (%s)\n" "$acc" "$folder"
+            printf "  Selected %d email(s) to delete:\n" "${#ids[@]}"
+            if [[ -f "$cfile" ]]; then
+                local OIFS="$IFS"; IFS=','; local del_csv="${ids[*]}"; IFS="$OIFS"
+                LC_ALL=C awk -F'\t' -v del_csv="$del_csv" '
+                    BEGIN {
+                        n = split(del_csv, a, ",")
+                        for (i = 1; i <= n; i++) sel[a[i]] = 1
+                    }
+                    ($1 in sel) {
+                        printf "    [%s] (%s) %s — %s\n", $1, $2, $4, $5
+                    }
+                ' "$cfile"
+            else
+                printf "    IDs: %s\n" "${ids[*]}"
+            fi
+            echo "========================================================================"
+            local ans=""
+            read -r -e -p "Permanently delete these ${#ids[@]} email(s)? [y/N] " ans </dev/tty
+            case "$ans" in
+                [Yy]*) ;;
+                *)
+                    __log "Deletion cancelled." -t info -l mail
+                    return 0
+                    ;;
+            esac
+        fi
+
+        local prov="$(__mail_get_conf "$acc" provider)"
+        if __mail_call_provider "$prov" rm "$acc" "$folder" "${ids[@]}"; then
+            __log "Deleted email(s) [${ids[*]}] from '$acc' ($folder)." -t success -l mail
+        else
+            __log "Failed to delete email(s) [${ids[*]}] from '$acc'." -t error -l mail
+            return 1
+        fi
+    }
+
+    __mail_email() {
+        local sub="${1:-ls}"; shift || true
+        case "$sub" in
+            ls|list)                   __mail_email_ls "$@" ;;
+            get|read|show)             __mail_email_get "$@" ;;
+            attach|attachments|dl)     __mail_email_attach "$@" ;;
+            send|compose|new)          __mail_email_send "$@" ;;
+            mv|move)                   __mail_email_mv "$@" ;;
+            cp|copy)                   __mail_email_cp "$@" ;;
+            rm|del|delete)             __mail_email_rm "$@" ;;
+            sync|refresh)              __mail_email_ls -U "$@" ;;
+            *)                         __mail_email_ls "$sub" "$@" ;;
+        esac
+    }
+}
