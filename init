@@ -4,16 +4,14 @@ _MAIL_DIR_RAW="${BASH_SOURCE[0]%/*}"
 [[ "$_MAIL_DIR_RAW" == "${BASH_SOURCE[0]}" ]] && _MAIL_DIR_RAW="."
 _MAIL_DIR="$(cd "$_MAIL_DIR_RAW" && pwd)"
 
-unalias mail 2>/dev/null || true
-
 __mail__() {
     __load script helper --from "$_MAIL_DIR/mods"
     __load script "*" --from "$_MAIL_DIR/mods/providers.d"
 
     __mail__.__help__() {
         local provs_csv provs_table
-        provs_csv="$(__mail_providers_csv)"
-        provs_table="$(__mail_providers_help_table)"
+        provs_csv="$(_mail_providers_csv)"
+        provs_table="$(_mail_providers_help_table)"
         cat <<EOF >&2
 ABOUT:
     omni email, drafts, folder & contact client (IMAP/SMTP + fzf)
@@ -56,6 +54,9 @@ EMAIL COMMANDS ('mail email'):
     email mv     [<id>...] -t <folder> Move one or multiple emails to <folder>
     email cp     [<id>...] -t <folder> Copy one or multiple emails to <folder>
     email rm     [<id>...] [-a <acc>]  Delete one or multiple emails (with confirmation)
+    email sync   [-a <acc>] [-F <fld>] Sync the folder cache (UID-based, does not mark mail read; --force bypasses watcher cache)
+    email watch  [-a <acc>] [-F <fld>] [-i <sec>] Keep the cache warm in the background; sync becomes instant
+    email unwatch [-a <acc>] [-F <fld>] Stop the background watcher
 
 DRAFTS COMMANDS ('mail drafts'):
     drafts ls                          List local drafts (Enter:view, Ctrl-E:edit, Ctrl-S:send, Ctrl-D:delete)
@@ -84,19 +85,19 @@ EOF
 
         case "$cmd" in
             account|acc|a|conf|config)
-                __mail_account "$@"
+                _mail_account "$@"
                 ;;
             folder|fld|f|mailbox|mb)
-                __mail_folder "$@"
+                _mail_folder "$@"
                 ;;
             email|e)
-                __mail_email "$@"
+                _mail_email "$@"
                 ;;
             drafts|draft|d)
-                __mail_drafts "$@"
+                _mail_drafts "$@"
                 ;;
             contact|cnt|c)
-                __mail_contact "$@"
+                _mail_contact "$@"
                 ;;
             *)
                 __log "Unknown command '$cmd'. Use: mail <account|folder|email|drafts|contact> ..." -t error -l mail
@@ -111,10 +112,10 @@ EOF
         local cmd="${COMP_WORDS[1]:-}"
         local subcmd="${COMP_WORDS[2]:-}"
         local provs="${MAIL_PROVIDERS[*]}"
-        local accs="$(__mail_accounts_list_names 2>/dev/null)"
-        local cnts="$(__mail_contacts_completion_words 2>/dev/null)"
-        local flds="$(__mail_folders_list_names 2>/dev/null)"
-        local drfs="$(__mail_drafts_list_ids 2>/dev/null)"
+        local accs="$(_mail_accounts_list_names 2>/dev/null)"
+        local cnts="$(_mail_contacts_completion_words 2>/dev/null)"
+        local flds="$(_mail_folders_list_names 2>/dev/null)"
+        local drfs="$(_mail_drafts_list_ids 2>/dev/null)"
 
         if [[ $COMP_CWORD -eq 1 ]]; then
             COMPREPLY=( $(compgen -W "account folder email drafts contact --help -h" -- "$cur") )
@@ -173,9 +174,9 @@ EOF
                 ;;
             email|e)
                 if [[ $COMP_CWORD -eq 2 ]]; then
-                    COMPREPLY=( $(compgen -W "ls get attach send mv cp rm sync" -- "$cur") )
+                    COMPREPLY=( $(compgen -W "ls get attach send mv cp rm sync watch unwatch" -- "$cur") )
                 elif [[ "$subcmd" == "ls" || "$subcmd" == "list" ]]; then
-                    COMPREPLY=( $(compgen -W "-a --account -F --folder -r --read -u --unread -t --title -s --subject -f --from -n --max -R --reverse -U --refresh --no-fzf" -- "$cur") )
+                    COMPREPLY=( $(compgen -W "-a --account -F --folder -r --read -u --unread -t --title -s --subject -f --from -n --max -R --reverse -U --refresh --force --no-fzf" -- "$cur") )
                 elif [[ "$subcmd" == "get" || "$subcmd" == "read" || "$subcmd" == "attach" || "$subcmd" == "attachments" ]]; then
                     COMPREPLY=( $(compgen -W "-a --account -F --folder -D --download -o --output" -- "$cur") )
                 elif [[ "$subcmd" == "send" || "$subcmd" == "compose" ]]; then
@@ -188,6 +189,8 @@ EOF
                     COMPREPLY=( $(compgen -W "-a --account -F --folder -t --to" -- "$cur") )
                 elif [[ "$subcmd" == "rm" || "$subcmd" == "del" ]]; then
                     COMPREPLY=( $(compgen -W "-a --account -F --folder -y --yes" -- "$cur") )
+                elif [[ "$subcmd" == "watch" || "$subcmd" == "daemon" || "$subcmd" == "unwatch" || "$subcmd" == "stopwatch" ]]; then
+                    COMPREPLY=( $(compgen -W "-a --account -F --folder -i --interval -n --max --idle -d --detach" -- "$cur") )
                 fi
                 ;;
             drafts|draft|d)
