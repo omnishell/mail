@@ -2402,6 +2402,7 @@ __helper__() {
     }
 
     _mail_email_ls() {
+        local -a _mail_ls_args=("$@")
         local acc="" folder="" filter_flag="" filter_title="" filter_from="" max=50 reverse=0 no_fzf=0 refresh=0 force=0
         while [[ $# -gt 0 ]]; do
             case "$1" in
@@ -2489,6 +2490,8 @@ __helper__() {
         fi
 
         _mail_email_get "${msg_ids[0]}" -a "$acc" -F "$folder"
+        # Return to the message list after closing the reader.
+        _mail_email_ls "${_mail_ls_args[@]}"
     }
 
     _mail_fetch_raw_eml() {
