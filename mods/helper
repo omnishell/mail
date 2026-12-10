@@ -1561,7 +1561,7 @@ __helper__() {
                 done
                 kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
             fi
-            rm -f "$f" "$tsf" "${f%.watch_pid}.watch_active"
+            rm -f "$f" "$tsf" "${f%.watch_pid}.watch_active" "${f%.watch_pid}.watch_log"
         done
     }
 
@@ -1580,10 +1580,10 @@ __helper__() {
         local cdir="$(_mail_cache_dir)"
         _mail_watch_stop "$acc"
         if [[ -n "$acc" ]]; then
-            rm -f "$cdir/${acc}_"*.tsv "$cdir/${acc}_"*.tsv.uidvalidity \
+            rm -f "$cdir/${acc}_"*.tsv "$cdir/${acc}_"*.tsv.uidvalidity "$cdir/${acc}_"*.tsv.watch_log \
                   "$cdir/bodies/${acc}_"* "$cdir/raw/${acc}_"*.eml 2>/dev/null
         else
-            rm -f "$cdir/"*.tsv "$cdir/"*.tsv.uidvalidity "$cdir/bodies/"* "$cdir/raw/"*.eml 2>/dev/null
+            rm -f "$cdir/"*.tsv "$cdir/"*.tsv.uidvalidity "$cdir/"*.tsv.watch_log "$cdir/bodies/"* "$cdir/raw/"*.eml 2>/dev/null
         fi
     }
 
@@ -1952,6 +1952,15 @@ __helper__() {
         return $rc
     }
 
+    _mail_watch_pid() {
+        local cfile="$1"
+        local pidf="${cfile}.watch_pid" pid=""
+        [[ -f "$pidf" ]] && read -r pid < "$pidf" 2>/dev/null
+        [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+        kill -0 "$pid" 2>/dev/null || return 1
+        printf '%s' "$pid"
+    }
+
     _mail_email_watch() {
         local acc="" folder="" interval="${MAIL_WATCH_INTERVAL:-30}" max=50
         local detach=0 idle="${MAIL_WATCH_IDLE:-1800}"
@@ -1979,11 +1988,23 @@ __helper__() {
         [[ "$max" =~ ^[0-9]+$ ]] && (( max > 0 )) || max=50
         [[ "$idle" =~ ^[0-9]+$ ]] || idle=1800
 
+        local cfile pidf tsfile activef oldpid=""
+        cfile="$(_mail_cache_file "$acc" "$folder")"
+        pidf="${cfile}.watch_pid"
+        tsfile="${cfile}.watch_ts"
+        activef="${cfile}.watch_active"
+
+        if oldpid="$(_mail_watch_pid "$cfile")"; then
+            __log "Watcher already running for '$acc' ($folder) as PID $oldpid." -t info -l mail
+            return 0
+        fi
+
         local helper="${BASH_SOURCE[0]}"
         local -a watch_args=(-a "$acc" -F "$folder" -i "$interval" -n "$max" --idle "$idle")
         if [[ "${MAIL_WATCH_REEXEC:-}" != "1" ]]; then
             local -a run_cmd=()
             if (( detach == 1 )); then
+                local logf="${cfile}.watch_log"
                 command -v setsid >/dev/null 2>&1 && run_cmd=(setsid)
                 run_cmd+=(nohup)
                 OMNIRC="${OMNIRC:-}" MAIL_WATCH_REEXEC=1 MAIL_WATCH_INTERVAL="$interval" \
@@ -1994,7 +2015,20 @@ __helper__() {
                         shift
                         _mail_email_watch "$@"
                     ' "omni-mail-watch" "$helper" "${watch_args[@]}" \
-                    </dev/null >/dev/null 2>&1 &
+                    </dev/null >"$logf" 2>&1 &
+                disown "$!" 2>/dev/null || true
+                chmod 600 "$logf" 2>/dev/null
+                local newpid="" i
+                for (( i=0; i<50; i++ )); do
+                    newpid="$(_mail_watch_pid "$cfile")" && break
+                    sleep 0.02
+                done
+                if [[ -n "$newpid" ]]; then
+                    __log "Watcher started for '$acc' ($folder), PID $newpid (every ${interval}s, log '$logf')." -t success -l mail
+                else
+                    __log "Watcher failed to start for '$acc' ($folder); see '$logf'." -t error -l mail
+                    return 1
+                fi
                 return 0
             fi
             OMNIRC="${OMNIRC:-}" MAIL_WATCH_REEXEC=1 MAIL_WATCH_INTERVAL="$interval" \
@@ -2008,17 +2042,9 @@ __helper__() {
             return $?
         fi
 
-        local cfile pidf tsfile activef oldpid=""
-        cfile="$(_mail_cache_file "$acc" "$folder")"
-        pidf="${cfile}.watch_pid"
-        tsfile="${cfile}.watch_ts"
-        activef="${cfile}.watch_active"
-
-        if [[ -f "$pidf" ]] && read -r oldpid < "$pidf" 2>/dev/null; then
-            if [[ "$oldpid" =~ ^[0-9]+$ ]] && kill -0 "$oldpid" 2>/dev/null; then
-                __log "Watcher already running for '$acc' ($folder) as PID $oldpid." -t info -l mail
-                return 0
-            fi
+        if oldpid="$(_mail_watch_pid "$cfile")"; then
+            __log "Watcher already running for '$acc' ($folder) as PID $oldpid." -t info -l mail
+            return 0
         fi
 
         printf '%s\n' "$BASHPID" > "${pidf}.tmp" && mv "${pidf}.tmp" "$pidf"
