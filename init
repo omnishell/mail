@@ -55,8 +55,11 @@ EMAIL COMMANDS ('mail email'):
     email cp     [<id>...] -t <folder> Copy one or multiple emails to <folder>
     email rm     [<id>...] [-a <acc>]  Delete one or multiple emails (with confirmation)
     email sync   [-a <acc>] [-F <fld>] Sync the folder cache (UID-based, does not mark mail read; --force bypasses watcher cache)
-    email watch  [-a <acc>] [-F <fld>] [-i <sec>] Keep the cache warm in the background; sync becomes instant
-    email unwatch [-a <acc>] [-F <fld>] Stop the background watcher
+    email watch  [-a <acc>] [-F <fld>] [-i <sec>] [-d] Keep cache warm manually/detached
+    email watch  -e/--enable [-a <acc>] [-F <fld>] Install + enable a systemd user unit (starts now and at boot)
+    email watch  -D/--disable                   Disable + remove the systemd unit
+    email watch  -s/--start | -S/--stop         Start/stop the systemd unit
+    email watch  -k/--kill                      Kill the running watcher (manual or systemd)
 
 DRAFTS COMMANDS ('mail drafts'):
     drafts ls                          List local drafts (Enter:view, Ctrl-E:edit, Ctrl-S:send, Ctrl-D:delete)
@@ -174,7 +177,7 @@ EOF
                 ;;
             email|e)
                 if [[ $COMP_CWORD -eq 2 ]]; then
-                    COMPREPLY=( $(compgen -W "ls get attach send mv cp rm sync watch unwatch" -- "$cur") )
+                    COMPREPLY=( $(compgen -W "ls get attach send mv cp rm sync watch" -- "$cur") )
                 elif [[ "$subcmd" == "ls" || "$subcmd" == "list" ]]; then
                     COMPREPLY=( $(compgen -W "-a --account -F --folder -r --read -u --unread -t --title -s --subject -f --from -n --max -R --reverse -U --refresh --force --no-fzf" -- "$cur") )
                 elif [[ "$subcmd" == "get" || "$subcmd" == "read" || "$subcmd" == "attach" || "$subcmd" == "attachments" ]]; then
@@ -189,8 +192,8 @@ EOF
                     COMPREPLY=( $(compgen -W "-a --account -F --folder -t --to" -- "$cur") )
                 elif [[ "$subcmd" == "rm" || "$subcmd" == "del" ]]; then
                     COMPREPLY=( $(compgen -W "-a --account -F --folder -y --yes" -- "$cur") )
-                elif [[ "$subcmd" == "watch" || "$subcmd" == "daemon" || "$subcmd" == "unwatch" || "$subcmd" == "stopwatch" ]]; then
-                    COMPREPLY=( $(compgen -W "-a --account -F --folder -i --interval -n --max --idle -d --detach" -- "$cur") )
+                elif [[ "$subcmd" == "watch" || "$subcmd" == "daemon" ]]; then
+                    COMPREPLY=( $(compgen -W "-a --account -F --folder -i --interval -n --max --idle -d --detach -e --enable -D --disable -s --start -S --stop -k --kill" -- "$cur") )
                 fi
                 ;;
             drafts|draft|d)
