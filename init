@@ -217,7 +217,12 @@ EOF
         esac
     }
 
+    __mail__.__aliases__() {
+        alias m="mail"
+    }
+
     __mail__.__init__() {
+        __aliases mail
         __compl mail
     }
 }
