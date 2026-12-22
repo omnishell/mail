@@ -47,11 +47,12 @@ FOLDER COMMANDS ('mail folder'):
     folder set [<folder>] [-a <acc>]   Set default folder for <account>
 
 EMAIL COMMANDS ('mail email'):
-    email ls     [-a <acc>] [-F <fld>] List emails (Enter:read, Tab:mark, Ctrl-A:attach, Ctrl-F:folder, Ctrl-O:move, Ctrl-D:del, Ctrl-R:reply, Ctrl-S:sync)
+    email ls     [-a <acc>] [-F <fld>] List emails (Enter:read, Tab:mark, Ctrl-A:contact, Ctrl-F:folder, Ctrl-O:move, Ctrl-D:del, Ctrl-R:reply, Ctrl-S:sync, Ctrl-V:attach)
     email get    [<id>] [-D] [-o <d>]  Read email & list attachments (pass -D to download attachments)
     email attach [<id>] [-o <dir>]     Inspect and download attachments from an email
     email send   [-a <acc>] [opts]     Compose & send an email (opens template in $EDITOR; repeatable -A <file>)
     email reply  [<id>] [-a <acc>] [-F <fld>] Reply to an email (opens compose template in $EDITOR)
+    email add-contact [<id>] [-a <acc>] [-F <fld>] Add the email sender as a contact
     email mv     [<id>...] -t <folder> Move one or multiple emails to <folder>
     email cp     [<id>...] -t <folder> Copy one or multiple emails to <folder>
     email rm     [<id>...] [-a <acc>]  Delete one or multiple emails (with confirmation)
@@ -178,13 +179,15 @@ EOF
                 ;;
             email|e)
                 if [[ $COMP_CWORD -eq 2 ]]; then
-                    COMPREPLY=( $(compgen -W "ls get attach send reply mv cp rm sync watch" -- "$cur") )
+                    COMPREPLY=( $(compgen -W "ls get attach send reply add-contact mv cp rm sync watch" -- "$cur") )
                 elif [[ "$subcmd" == "ls" || "$subcmd" == "list" ]]; then
                     COMPREPLY=( $(compgen -W "-a --account -F --folder -r --read -u --unread -t --title -s --subject -f --from -n --max -R --reverse -U --refresh --force --no-fzf" -- "$cur") )
                 elif [[ "$subcmd" == "get" || "$subcmd" == "read" || "$subcmd" == "attach" || "$subcmd" == "attachments" ]]; then
                     COMPREPLY=( $(compgen -W "-a --account -F --folder -D --download -o --output" -- "$cur") )
                 elif [[ "$subcmd" == "reply" || "$subcmd" == "respond" ]]; then
                     COMPREPLY=( $(compgen -W "-a --account -F --folder -y --yes -A --attach" -- "$cur") )
+                elif [[ "$subcmd" == "add-contact" || "$subcmd" == "contact" ]]; then
+                    COMPREPLY=( $(compgen -W "-a --account -F --folder" -- "$cur") )
                 elif [[ "$subcmd" == "send" || "$subcmd" == "compose" ]]; then
                     if [[ "$cur" == -* ]]; then
                         COMPREPLY=( $(compgen -W "-a --account -T --to -c --cc -B --bcc -t --title -s --subject -b --body -A --attach -d --draft -y --yes" -- "$cur") )

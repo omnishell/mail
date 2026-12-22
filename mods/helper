@@ -698,22 +698,32 @@ __helper__() {
     }
 
     _mail_select_folder_interactive() {
-        local acc="$1" prompt_str="${2:-Folder > }"
+        local acc="$1" prompt_str="${2:-Folder > }" use_defaults="${3:-0}"
         local fcache="$(_mail_folder_cache_file "$acc")"
-        if [[ ! -f "$fcache" || ! -s "$fcache" ]]; then
+        local folder_data=""
+        if [[ -f "$fcache" && -s "$fcache" ]]; then
+            folder_data="$(cat "$fcache")"
+        elif (( use_defaults == 1 )); then
+            folder_data=$'INBOX\t-\nSENT\t-\nTRASH\t-\nSPAM\t-'
+        else
             _mail_imap_sync_folders "$acc" || return 1
+            if [[ -f "$fcache" && -s "$fcache" ]]; then
+                folder_data="$(cat "$fcache")"
+            else
+                folder_data=$'INBOX\t-\nSENT\t-\nTRASH\t-\nSPAM\t-'
+            fi
         fi
         local cur_def="$(_mail_get_conf "$acc" folder)"
         [[ -z "$cur_def" ]] && cur_def="INBOX"
 
         if command -v fzf >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
             local sel
-            sel=$(LC_ALL=C awk -F'\t' -v def="$cur_def" '
-                {
+            sel=$(printf '%s\n' "$folder_data" | LC_ALL=C awk -F'\t' -v def="$cur_def" '
+                NF >= 1 && $1 != "" {
                     mark = ($1 == def ? "*" : " ")
-                    printf "%s %-28s %s\n", mark, $1, ($2 != "-" ? "(" $2 ")" : "")
+                    printf "%s %-28s %s\n", mark, $1, ($2 != "-" && $2 != "" ? "(" $2 ")" : "")
                 }
-            ' "$fcache" | fzf --no-print-query --header="Select folder (* = default)" --prompt="$prompt_str" --height=50% --layout=reverse --border)
+            ' | fzf --no-print-query --header="Select folder (* = default)" --prompt="$prompt_str" --height=50% --layout=reverse --border)
             [[ -z "$sel" ]] && return 1
             echo "$sel" | LC_ALL=C awk '{ sub(/^\*[ \t]*/, ""); sub(/[ \t]*\([^)]*\)[ \t]*$/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); print }'
         else
@@ -2476,8 +2486,8 @@ __helper__() {
 
         # Include 'enter' explicitly in --expect and pass --no-print-query so index 0 is ALWAYS the key and index 1..N are the selected lines
         local -a fzf_lines=()
-        mapfile -t fzf_lines < <(printf '%s\n' "$out" | fzf -m --no-print-query --expect=enter,ctrl-d,ctrl-s,ctrl-r,ctrl-f,ctrl-o,ctrl-a \
-            --header="$(printf '%-8s %-19s %s %-44s   %s' '[ID]' '(Date)' '[S]' 'Subject' 'From')  |  Enter:read  Ctrl-A:attach  Ctrl-F:folder  Ctrl-O:move  Ctrl-R:reply  Ctrl-S:sync  Ctrl-D:del" \
+        mapfile -t fzf_lines < <(printf '%s\n' "$out" | fzf -m --no-print-query --expect=enter,ctrl-d,ctrl-s,ctrl-r,ctrl-f,ctrl-o,ctrl-a,ctrl-v \
+            --header="$(printf '%-8s %-19s %s %-44s   %s' '[ID]' '(Date)' '[S]' 'Subject' 'From')  |  Enter:read  Ctrl-A:contact  Ctrl-F:folder  Ctrl-O:move  Ctrl-R:reply  Ctrl-S:sync  Ctrl-V:attach  Ctrl-D:del" \
             --prompt="[$acc:$folder] > " --height=65% --layout=reverse --border)
         (( ${#fzf_lines[@]} == 0 )) && return 0
 
@@ -2488,7 +2498,7 @@ __helper__() {
             return $?
         elif [[ "$key" == "ctrl-f" ]]; then
             local next_fld
-            next_fld="$(_mail_select_folder_interactive "$acc" "[$acc] Switch Folder > ")" || return 0
+            next_fld="$(_mail_select_folder_interactive "$acc" "[$acc] Switch Folder > " 1)" || return 0
             _mail_email_ls -a "$acc" -F "$next_fld" -n "$max"
             return $?
         fi
@@ -2510,6 +2520,11 @@ __helper__() {
             _mail_email_mv "${msg_ids[@]}" -a "$acc" -F "$folder"
             return $?
         elif [[ "$key" == "ctrl-a" ]]; then
+            _mail_email_add_contact "${msg_ids[0]}" -a "$acc" -F "$folder"
+            local arc=$?
+            _mail_email_ls "${_mail_ls_args[@]}"
+            return $arc
+        elif [[ "$key" == "ctrl-v" ]]; then
             _mail_email_attach "${msg_ids[0]}" -a "$acc" -F "$folder"
             return $?
         elif [[ "$key" == "ctrl-r" ]]; then
@@ -3567,6 +3582,145 @@ __helper__() {
         _mail_email_send "${send_args[@]}"
     }
 
+    _mail_email_add_contact() {
+        local msg_id="" acc="" folder=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -a|--account) acc="$2"; shift 2 ;;
+                --account=*)  acc="${1#*=}"; shift ;;
+                -F|--folder)  folder="$2"; shift 2 ;;
+                --folder=*)   folder="${1#*=}"; shift ;;
+                -*) shift ;;
+                *) [[ -z "$msg_id" ]] && msg_id="$1"; shift ;;
+            esac
+        done
+
+        acc="$(_mail_resolve_account "$acc")" || return 1
+        [[ -z "$folder" ]] && folder="$(_mail_get_conf "$acc" folder)"
+        [[ -z "$folder" ]] && folder="INBOX"
+
+        if [[ -z "$msg_id" ]]; then
+            if command -v fzf >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
+                local list_out sel
+                list_out="$(_mail_email_ls -a "$acc" -F "$folder" --no-fzf)" || return 1
+                [[ -z "$list_out" || "$list_out" == "No "* ]] && return 0
+                sel=$(printf '%s\n' "$list_out" | fzf --no-print-query --header="Select email to add sender as contact" --prompt="Contact from > " --height=50% --layout=reverse --border)
+                [[ -z "$sel" ]] && return 0
+                [[ "$sel" =~ ^[[:space:]]*\[([0-9]+)\] ]] && msg_id="${BASH_REMATCH[1]}"
+            else
+                __log "Usage: mail email add-contact [<id>] [-a <account>] [-F <folder>]" -t error -l mail
+                return 1
+            fi
+        fi
+        [[ -z "$msg_id" ]] && return 0
+
+        _mail_uid_cache_ready "$acc" "$folder" || return 1
+        _mail_fetch_raw_eml "$acc" "$folder" "$msg_id" || return 1
+        local rcache cfile
+        rcache="$(_mail_raw_cache_file "$acc" "$folder" "$msg_id")"
+        cfile="$(_mail_cache_file "$acc" "$folder")"
+        if [[ -f "$cfile" ]]; then
+            LC_ALL=C awk -F'\t' -v OFS='\t' -v id="$msg_id" '$1 == id { $3 = "R" } { print }' "$cfile" > "${cfile}.tmp" && mv "${cfile}.tmp" "$cfile"
+        fi
+
+        local meta orig_from orig_to orig_cc orig_date orig_subject orig_reply_to
+        meta="$(_mail_parse_mime_eml "$rcache" "reply_meta")"
+        IFS=$'\x1f' read -r orig_from orig_to orig_cc orig_date orig_subject orig_reply_to <<< "$meta"
+        [[ -z "$orig_from" ]] && { __log "Could not determine sender of email [$msg_id]." -t error -l mail; return 1; }
+
+        local sender_email sender_name
+        sender_email="$(_mail_extract_addr "$orig_from")"
+        sender_name=""
+        if [[ "$orig_from" =~ ^[[:space:]]*\"?([^\"<]*)\"?[[:space:]]*\< ]]; then
+            sender_name="${BASH_REMATCH[1]}"
+        fi
+        sender_name="${sender_name%\"}"
+        sender_name="${sender_name#\"}"
+        sender_name="${sender_name#"${sender_name%%[![:space:]]*}"}"
+        sender_name="${sender_name%"${sender_name##*[![:space:]]}"}"
+        if [[ -z "$sender_name" ]]; then
+            sender_name="${sender_email%@*}"
+        fi
+
+        local store existing_row=""
+        store="$(_mail_contact_store_file)"
+        if [[ -f "$store" && -s "$store" && -n "$sender_email" ]]; then
+            existing_row=$(LC_ALL=C awk -F'\t' -v e="$sender_email" 'tolower($3) == tolower(e) { print $0; exit }' "$store")
+        fi
+        local cur_id="" cur_name="" cur_email="" cur_phone="" cur_org="" cur_notes=""
+        if [[ -n "$existing_row" ]]; then
+            IFS=$'\t' read -r cur_id cur_name cur_email cur_phone cur_org cur_notes <<< "$existing_row"
+        fi
+
+        local def_name="${cur_name:-$sender_name}"
+        local def_email="${cur_email:-$sender_email}"
+        local def_phone="$cur_phone"; [[ "$def_phone" == "-" ]] && def_phone=""
+        local def_org="$cur_org";     [[ "$def_org" == "-" ]] && def_org=""
+        local def_notes="$cur_notes"; [[ "$def_notes" == "-" ]] && def_notes=""
+        local def_id="$cur_id"
+        if [[ -z "$def_id" ]]; then
+            local base_id
+            base_id=$(LC_ALL=C awk -v s="${def_name:-${def_email%@*}}" '
+                BEGIN {
+                    s = tolower(s)
+                    gsub(/[^a-z0-9._-]+/, "-", s)
+                    gsub(/^-+|-+$/, "", s)
+                    print s
+                }
+            ')
+            [[ -z "$base_id" ]] && base_id="contact"
+            def_id="$base_id"
+            if [[ -f "$store" && -s "$store" ]]; then
+                local n=2
+                while LC_ALL=C awk -F'\t' -v id="$def_id" 'tolower($1) == tolower(id) { f = 1; exit } END { exit !f }' "$store"; do
+                    def_id="${base_id}-${n}"
+                    n=$((n + 1))
+                done
+            fi
+        fi
+
+        echo "========================================================================"
+        if [[ -n "$cur_id" ]]; then
+            echo "                   EDIT CONTACT FROM EMAIL"
+        else
+            echo "                   ADD CONTACT FROM EMAIL"
+        fi
+        echo "========================================================================"
+        printf "  From:    %s\n" "$orig_from"
+        printf "  Subject: %s\n" "${orig_subject:-(No Subject)}"
+        printf "  Account: %s (%s)\n" "$acc" "$folder"
+        echo "------------------------------------------------------------------------"
+        echo "  Edit fields and press Enter to keep each value."
+
+        local in_id="$def_id" in_name="$def_name" in_email="$def_email"
+        local in_phone="$def_phone" in_org="$def_org" in_notes="$def_notes"
+        read -r -e -i "$in_id" -p "Contact ID: " in_id </dev/tty || return 0
+        read -r -e -i "$in_name" -p "Name: " in_name </dev/tty || return 0
+        read -r -e -i "$in_email" -p "Email: " in_email </dev/tty || return 0
+        read -r -e -i "$in_phone" -p "Phone: " in_phone </dev/tty || return 0
+        read -r -e -i "$in_org" -p "Organization: " in_org </dev/tty || return 0
+        read -r -e -i "$in_notes" -p "Notes: " in_notes </dev/tty || return 0
+
+        local v val
+        for v in in_id in_name in_email in_phone in_org in_notes; do
+            val="${!v}"
+            val="${val#"${val%%[![:space:]]*}"}"
+            val="${val%"${val##*[![:space:]]}"}"
+            printf -v "$v" '%s' "$val"
+        done
+
+        if [[ -z "$in_id" || -z "$in_name" || -z "$in_email" ]]; then
+            __log "Contact ID, Name and Email are required." -t error -l mail
+            return 1
+        fi
+
+        local mode="new"
+        if [[ -n "$cur_id" && "$in_id" == "$cur_id" ]]; then
+            mode="set"
+        fi
+        _mail_contact_save "$mode" "$in_id" -n "$in_name" -e "$in_email" -p "$in_phone" -o "$in_org" -N "$in_notes"
+    }
+
     _mail_imap_transfer() {
         local mode="$1" acc="$2" src_folder="$3" dst_folder="$4"; shift 4
         local -a ids=("$@")
@@ -3762,6 +3916,7 @@ __helper__() {
             attach|attachments|dl)     _mail_email_attach "$@" ;;
             send|compose|new)          _mail_email_send "$@" ;;
             reply|respond)             _mail_email_reply "$@" ;;
+            add-contact|contact)       _mail_email_add_contact "$@" ;;
             mv|move)                   _mail_email_mv "$@" ;;
             cp|copy)                   _mail_email_cp "$@" ;;
             rm|del|delete)             _mail_email_rm "$@" ;;
