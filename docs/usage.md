@@ -2,7 +2,7 @@
 
 # About
 
-**`mail`** is an IMAP/SMTP email client for the [Omni Shell Framework](../../omni/README.md). It manages accounts, remote folders, emails, attachments, local drafts, and contacts from the command line, with interactive `fzf` pickers, MIME rendering, UID-based disk caching, and optional systemd user units for background cache synchronization.
+`mail` is an IMAP/SMTP email client for the [Omni Shell Framework](https://github.com/omnishell/omni). It manages accounts, remote folders, emails, attachments, local drafts, and contacts from the command line, with interactive `fzf` pickers, MIME rendering, UID-based disk caching, and optional systemd user units for background cache synchronization.
 
 The client is written in Bash and `awk` and uses `curl` for IMAPS/SMTPS operations. Providers live in `mods/providers.d/`; the bundled `generic` provider works with any RFC-compliant IMAPS/SMTPS server.
 

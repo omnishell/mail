@@ -11,7 +11,7 @@
 
 # About
 
-**`mail`** is an IMAP/SMTP email client for the Omni framework. It manages accounts, folders, emails, attachments, local drafts, and contacts from the command line, with optional `fzf` pickers, caching, and background watching.
+`mail` is an IMAP/SMTP email client for the [Omni framework](https://github.com/omnishell/omni). It manages accounts, folders, emails, attachments, local drafts, and contacts from the command line, with optional `fzf` pickers, caching, and background watching.
 
 # Install
 
