@@ -3199,6 +3199,11 @@ __helper__() {
         local smtp email
         smtp="$(_mail_norm_url smtp "$(_mail_get_conf "$acc" smtp)")"
         email="$(_mail_get_conf "$acc" email)"
+        [[ -z "$email" ]] && email="$(_mail_get_conf "$acc" user)"
+        if [[ -z "$email" ]]; then
+            __log "No sender email configured for '$acc'. Run 'mail account set $acc -e <email>'." -t error -l mail
+            return 1
+        fi
         _mail_curl_auth_args "$acc" || return 1
 
         local -a rcpt_flags=()
@@ -3389,8 +3394,10 @@ __helper__() {
         [[ -z "$resolved_to" ]] && { __log "Recipient (-T/--to) is required." -t error -l mail; return 1; }
 
         local sender_name sender_email
-        sender_name="$(_mail_get_conf "$acc" name)"
         sender_email="$(_mail_get_conf "$acc" email)"
+        [[ -z "$sender_email" ]] && sender_email="$(_mail_get_conf "$acc" user)"
+        sender_name="$(_mail_get_conf "$acc" name)"
+        [[ -z "$sender_name" ]] && sender_name="$sender_email"
 
         echo "========================================================================"
         echo "                   EMAIL TRANSMISSION CONFIRMATION"
